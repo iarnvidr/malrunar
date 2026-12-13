@@ -45,7 +45,13 @@ export async function connection(fn) {
   const send = async (method, params = {}) => {
     if (method === 'browsingContext.getTree') return { contexts: (await tabs()).map(tab => ({
       context: String(tab.id), url: tab.url, title: tab.title, active: tab.active, status: tab.status, discarded: tab.discarded,
+      windowId: tab.windowId, index: tab.index, lastAccessed: tab.lastAccessed, pinned: tab.pinned, incognito: tab.incognito, audible: tab.audible,
     })) };
+    // Window and tab control that needs no page access (see browser-actions.ts); the answer is JSON.
+    if (method === 'extension.action') {
+      const result = await tool('browser-action', { action: params.action, params: params.params || {} });
+      return JSON.parse(result.content?.find(item => item.type === 'text')?.text ?? 'null');
+    }
     if (method === 'script.evaluate') return { type: 'success', result: {
       value: await evaluate(params.target.context, `async () => (${params.expression})`),
     } };

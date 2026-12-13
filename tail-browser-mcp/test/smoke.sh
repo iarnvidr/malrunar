@@ -35,9 +35,15 @@ names = set(z.namelist())
 for need in ('manifest.json', 'dist/background.js', 'dist/options.js', 'options.html'):
     assert need in names, f'xpi lacks {need}'
 manifest = json.loads(z.read('manifest.json'))
-assert manifest['version'] == '2.0.23.2', manifest['version']
+assert manifest['version'] == '2.0.23.3', manifest['version']
 assert 'http://127.0.0.1/*' in manifest['permissions']
-assert f'config.browserId = "{sys.argv[2]}"' in z.read('dist/background.js').decode(), 'browser id not baked in'
+# Page access is granted with the extension, not by a dialog nobody sees: one broad host permission.
+assert '<all_urls>' in manifest['permissions'] and '<all_urls>' not in manifest.get('optional_permissions', [])
+assert 'cookies' in manifest['optional_permissions']
+background = z.read('dist/background.js').decode()
+assert f'config.browserId = "{sys.argv[2]}"' in background, 'browser id not baked in'
+assert 'browser-action-result' in background, 'the browser-action command is missing'
+assert '"<all_urls>"' in background and 'Page scripts cannot run in this page' in background, 'the scheme check is missing'
 PY
 
 echo '== server and client round trip (pinned node image)'

@@ -53,9 +53,18 @@ console.log('navigate:', navigated);
 const after = (await call('browser_read'))[0].text;
 assert(after.includes(expectSecond), `after browser_navigate the page text is not '${expectSecond}': ${after.slice(0, 200)}`);
 
+// Any scheme the browser accepts: a blank page is a page, and a tab can be opened and closed again.
+await call('browser_navigate', { url: 'about:blank' });
+const blank = JSON.parse((await call('browser_tabs'))[0].text);
+assert(blank.some(tab => tab.url === 'about:blank'), 'browser_navigate did not open about:blank');
+assert((await call('browser_read'))[0].text.includes('URL: about:blank'), 'browser_read of about:blank');
+const opened = JSON.parse((await call('browser_new_tab', { url: first }))[0].text);
+assert(opened.url === first && opened.tab_id !== undefined, 'browser_new_tab did not open the fixture');
+await call('browser_close_tab', { tab_id: opened.tab_id });
+assert(!JSON.parse((await call('browser_tabs'))[0].text).some(tab => String(tab.tab_id) === String(opened.tab_id)), 'browser_close_tab left the tab open');
 let refused = false;
-try { await call('browser_navigate', { url: 'file:///etc/passwd' }); } catch (error) { refused = /HTTP\(S\)/.test(error.message); }
-assert(refused, 'browser_navigate accepted a non-HTTP URL');
+try { await call('browser_navigate', { url: 'not a url' }); } catch (error) { refused = /needs a scheme/.test(error.message); }
+assert(refused, 'browser_navigate accepted something that is not a URL');
 
 child.stdin.end();
 child.kill();

@@ -80,7 +80,7 @@ Nothing is added to `PATH` and nothing is created outside `/opt/malrunar/msteams
 | `sync-browser [--dry-run]` | Copies the Microsoft web cookies of the MCP session into the visible browser's profile so one sign-in covers both |
 | `device-login [--region-only]` | **Off unless `MALRUNAR_MSTEAMS_MCP_DEVICE_LOGIN=1`.** See [Device-code sign-in](#device-code-sign-in-optional-off-by-default) |
 | `open [url]` | `malrunar-work-browser-open`: a tab in the running visible browser |
-| `browser-mcp` | A second MCP server (stdio) that lists, reads, screenshots, clicks in and navigates the visible browser's windows. See [browser-mcp](#browser-mcp) |
+| `browser-mcp` | A second MCP server (stdio) that lists, reads, screenshots, clicks in, navigates and controls the visible browser's windows and tabs. See [browser-mcp](#browser-mcp) |
 | `check` | Verifies the dependencies and the libraries of the Playwright Firefox; names anything missing |
 
 When started as root (a `docker exec` or supervisord) the command switches to the desktop user with
@@ -115,7 +115,8 @@ All variables are optional except where the table says otherwise. The patched pa
 | `MALRUNAR_MSTEAMS_MCP_BROWSER_MCP_BACKEND` | `bidi` | `browser-mcp`: how page text is read: `bidi` (WebDriver BiDi) or `tail` |
 | `MALRUNAR_MSTEAMS_MCP_BIDI_URL` | `ws://127.0.0.1:9222/session` | `browser-mcp`: where Firefox's BiDi server listens |
 | `MALRUNAR_MSTEAMS_MCP_TAIL_CLIENT` | `/opt/malrunar/tail-browser-mcp/client.mjs` | `browser-mcp` with `tail`: the Tail client |
-| `MALRUNAR_MSTEAMS_MCP_DOWNLOADS_DIR` | `$HOME/Downloads` | `browser-mcp`: where `browser_file_text` looks for the downloaded file |
+| `MALRUNAR_MSTEAMS_MCP_DOWNLOADS_DIR` | `$HOME/Downloads` | `browser-mcp`: where `browser_file_text` and `browser_download` look for the downloaded file |
+| `TAIL_MCP_URL`, `TAIL_BROWSER_ID` | `http://127.0.0.1:18790/mcp`, the id baked into the extension | `browser-mcp` with `tail`: the Tail server, and which connected browser to drive (also read by the Tail client) |
 
 The session lives where upstream puts it, `$HOME/.teams-mcp-server` (`session-state.json`,
 `token-cache.json`, the package's browser profile in `browser-profile/`). That path is not configurable:
@@ -162,17 +163,47 @@ the profile's version stamp, but a profile written by a newer Firefox than Playw
 
 ## browser-mcp
 
-`browser-mcp` is a stdio MCP server for an AI agent that should see what you see: `browser_windows`,
-`browser_tabs`, `browser_screenshot`, `browser_read` (text of the page, read without changing the
-selection or focus), `browser_file_text` (downloads a document through the signed-in browser and extracts
-its text), `browser_click`, `browser_type`, `browser_key`, `browser_scroll`, `browser_navigate`. It only
-exposes windows whose Firefox was started with the visible browser's profile. It drives the display with
+`browser-mcp` is a stdio MCP server for an AI agent that should see what you see. It drives the visible browser
+with its own window and tab ids (never the X11 window title, which is the same "Mozilla Firefox" for every
+window) and uses the display only for what has no API: real mouse and keyboard input and full-window screenshots.
+It only exposes windows whose Firefox was started with the visible browser's profile. It drives the display with
 `xdotool`, so **it can type and click in the desktop session**: give it to agents you would give the keyboard to.
+
+| Tool | What it does |
+|---|---|
+| `browser_windows`, `browser_tabs` | The windows (the browser's window ids, which one is focused, the active tab of each, the X window id) and every tab (`tab_id`, `window_id`, `url`, `title`, `active`, `status`) |
+| `browser_read`, `browser_eval`, `browser_wait` | Page text read without changing focus; JavaScript in a page; wait until a tab has loaded (and optionally a URL, text or selector) |
+| `browser_navigate`, `browser_new_tab`, `browser_new_window`, `browser_switch_tab`, `browser_close_tab`, `browser_close_window`, `browser_back`, `browser_forward`, `browser_reload` | Tab and window control. Any URL scheme works (`about:blank`, `about:newtab`, `file:`, `data:`, `view-source:`, ...); one the browser's API refuses (such as `about:preferences`) is typed into the address bar. The last tab and the last window are kept unless `force` is given |
+| `browser_screenshot`, `browser_click`, `browser_type`, `browser_key`, `browser_scroll` | The window as the person sees it, and input to it |
+| `browser_file_text`, `browser_download`, `browser_upload` | Read a document through the signed-in browser; save a file from a URL; put a local file into an `<input type=file>` (at most 8 MB) |
+| `browser_cookies` | Cookie metadata (name, domain, path, flags, expiry, value length); values only with `include_values` |
+| `browser_health` | What can be reached: the browser, the Tail server and extension, the desktop windows |
+
+Every tool that acts on a page takes `window_id`, `tab_id` or `tab_url` (in that order of precedence) and, without
+them, uses the active tab of the focused window. A `window_id` that is an X window id, as returned by earlier
+versions of `browser_windows`, still works.
+
+**Which X window is a browser window.** With the Tail backend, `browser-mcp` asks the browser to put a short unique
+word in front of one window's title, finds the X window that shows it, and removes the word again; the answer is
+remembered. Without that (WebDriver BiDi has no such call) it matches by title, and says so when it cannot decide.
+
+**Pages that are not web pages** (`about:newtab`, `view-source:`, `data:`, ...) have no text a script can read:
+`browser_read` says so instead of failing, and a screenshot of them needs no page access.
+
+**Reconnecting.** A browser that cannot be reached (the Tail server or extension restarting, a BiDi session still
+closing) is retried a few times with a growing pause. A request that may already have reached the page is repeated
+only for a read, never for a navigation, a click or a close. When the browser stays unreachable the error says which
+part is missing. A start-up probe logs the state of the Tail server on stderr; it never delays the protocol.
 
 Reading page text needs the browser started with a BiDi port; with the work-browser component:
 `MALRUNAR_WORK_BROWSER_ARGS=--remote-debugging-port=9222`. (Port 9222 is Firefox's remote agent on the
 loopback interface of the container; do not publish it.) With the Tail backend the page is read through that
-extension instead. The smoke test runs it against the real work browser under a virtual display.
+extension instead; window control, cookies and the window marker need the extension of `tail-browser-mcp`
+2.0.23.3 or newer (an older one still reads, navigates over http(s) and lists tabs, and the error says what is
+missing). The extension then holds the "access data for all websites" permission from install, so no dialog is
+needed on the desktop the first time a page is read; `cookies` stays an optional permission that asks once. The
+unit tests (`test/unit/work-browser-mcp.test.mjs`) run it against a modelled browser and a fake X display; the
+smoke test runs it against the real work browser under a virtual display.
 
 ## Patches
 
