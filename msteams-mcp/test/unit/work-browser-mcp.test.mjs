@@ -303,13 +303,13 @@ test('switching, closing and history', async () => {
   } finally { w.close(); }
 });
 
-test('cookies come without values unless asked for; uploads and downloads', async () => {
+test('cookies are described, never returned; uploads and downloads', async () => {
   const w = world();
   try {
     const [cookie] = await w.json('browser_cookies', { domain: 'example.com' });
     assert.equal(cookie.name, 'session');
     assert.equal('value' in cookie, false);
-    assert.equal((await w.json('browser_cookies', { domain: 'example.com', include_values: true }))[0].value, 'not-a-secret');
+    assert.equal(cookie.valueLength, 12);
 
     const file = path.join(w.dir, 'upload.txt');
     fs.writeFileSync(file, 'hello');
@@ -337,6 +337,20 @@ test('a connection that is not there yet is retried with a pause, and a navigati
     await assert.rejects(n.tool('browser_navigate', { url: 'https://example.com/once' }), /Timed out waiting for response/);
     assert.equal(n.asked('browsingContext.navigate'), 1);
   } finally { n.close(); }
+
+  // A connection that resets after the browser acted looks like "never connected": a navigation or close must
+  // still happen once (a repeated close would close whatever tab became active next).
+  const reset = world({ FAKE_RESET_ONCE: 'browsingContext.navigate' });
+  try {
+    await assert.rejects(reset.tool('browser_navigate', { url: 'https://example.com/once' }), /ECONNRESET/);
+    assert.equal(reset.asked('browsingContext.navigate'), 1);
+  } finally { reset.close(); }
+  const closing = world({ FAKE_RESET_ONCE: 'browsingContext.close' });
+  try {
+    await assert.rejects(closing.tool('browser_close_tab', { tab_id: 22 }), /ECONNRESET/);
+    assert.equal(closing.asked('browsingContext.close'), 1);
+    assert.deepEqual(closing.state().tabs.map(tab => tab.id), [11, 21], 'only the chosen tab was closed');
+  } finally { closing.close(); }
 
   const r = world({ FAKE_TIMEOUT_ONCE: 'script.evaluate' });
   try {
@@ -418,6 +432,18 @@ function bidiServer() {
   });
   return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve({ port: server.address().port, commands, contexts, close: () => server.close() })));
 }
+
+test('with BiDi off the address-bar navigation of earlier versions still works', async () => {
+  const w = world({ MALRUNAR_MSTEAMS_MCP_BROWSER_MCP_BACKEND: 'bidi', MALRUNAR_MSTEAMS_MCP_BIDI_URL: 'ws://127.0.0.1:1/session' });
+  try {
+    assert.match((await w.tool('browser_navigate', { url: 'https://example.com/typed' }))[0].text, /^Done\./);
+    const typed = w.x11().filter(call => call.command === 'xdotool').map(call => call.args);
+    assert.ok(typed.some(args => args[0] === 'type' && args.at(-1) === 'https://example.com/typed'));
+    assert.ok(typed.some(args => args[0] === 'key' && args.includes('ctrl+l')));
+    // Input needs no page access either.
+    await w.tool('browser_key', { key: 'Escape' });
+  } finally { w.close(); }
+});
 
 test('the BiDi backend lists windows by client window and opens about:blank', async () => {
   const bidi = await bidiServer();

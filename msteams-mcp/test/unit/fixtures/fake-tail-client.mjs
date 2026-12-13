@@ -5,13 +5,14 @@
 // and every request is appended to its `log` so tests can see what was (and was not) asked of the browser.
 //   FAKE_FAIL_CONNECTIONS=n  the first n sessions fail as if no browser were connected
 //   FAKE_TIMEOUT_ONCE=m      the first request with method m (or action m) is carried out and then reports a timeout
+//   FAKE_RESET_ONCE=m        the same, but the connection is reported reset (an error that looks like "nothing was sent")
 import { readFileSync, writeFileSync } from 'node:fs';
 
 const file = process.env.FAKE_STATE;
 const load = () => JSON.parse(readFileSync(file, 'utf8'));
 const save = state => writeFileSync(file, JSON.stringify(state));
 let connections = 0;
-const timedOut = new Set();
+const faulted = new Set();
 
 const PRIVILEGED = /^(about:(?!blank$|newtab$|home$)|view-source:|data:|file:|javascript:|chrome:)/i;
 const scriptable = url => /^(https?|file|ftp):/i.test(url) || /^about:blank$/i.test(url);
@@ -20,15 +21,18 @@ const titleOf = url => (/^about:newtab$/.test(url) ? 'New Tab' : /^about:blank$/
 
 export async function connection(fn) {
   if (connections++ < Number(process.env.FAKE_FAIL_CONNECTIONS || 0)) throw new Error('Browser "browser" is not connected.');
+  // The fault to raise after this request has been carried out, if any.
   const request = (state, name) => {
     state.log.push(name);
-    if (process.env.FAKE_TIMEOUT_ONCE === name && !timedOut.has(name)) { timedOut.add(name); save(state); return true; }
-    return false;
+    for (const [variable, message] of [['FAKE_TIMEOUT_ONCE', 'Timed out waiting for response'], ['FAKE_RESET_ONCE', 'read ECONNRESET']]) {
+      if (process.env[variable] === name && !faulted.has(variable)) { faulted.add(variable); return message; }
+    }
+    return null;
   };
   const send = async (method, params = {}) => {
     const state = load();
-    const timeout = request(state, method === 'extension.action' ? `action:${params.action}` : method);
-    const finish = value => { save(state); if (timeout) throw new Error('Timed out waiting for response'); return value; };
+    const fault = request(state, method === 'extension.action' ? `action:${params.action}` : method);
+    const finish = value => { save(state); if (fault) throw new Error(fault); return value; };
     const tab = id => state.tabs.find(t => String(t.id) === String(id));
     const windowOf = id => state.windows.find(w => w.id === Number(id));
     const touch = target => { target.lastAccessed = ++state.clock; };
@@ -112,7 +116,7 @@ export async function connection(fn) {
         tab(p.tabId).status = 'complete';
         return finish(true);
       case 'cookies':
-        return finish([{ name: 'session', domain: '.example.com', path: '/', secure: true, httpOnly: true, valueLength: 12, ...(p.includeValues ? { value: 'not-a-secret' } : {}) }]);
+        return finish([{ name: 'session', domain: '.example.com', path: '/', secure: true, httpOnly: true, valueLength: 12 }]);
       default: throw new Error(`Unknown browser action: ${params.action}`);
     }
   };

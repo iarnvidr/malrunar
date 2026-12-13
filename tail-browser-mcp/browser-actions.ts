@@ -150,9 +150,10 @@ export async function runBrowserAction(action: string, params: Params = {}): Pro
       const visible = [];
       for (const cookie of cookies) {
         if (await isDomainInDenyList(`https://${cookie.domain.replace(/^\./, "")}/`)) continue;
-        // Values are secrets; they are only returned when the caller asks for them.
+        // Cookie values are session secrets and this command is reachable by anything that can reach the
+        // Tail server: it describes cookies and never returns what is in them.
         const { value, ...metadata } = cookie;
-        visible.push(params.includeValues === true ? cookie : { ...metadata, valueLength: value.length });
+        visible.push({ ...metadata, valueLength: value.length });
       }
       return visible.slice(0, 1000);
     }

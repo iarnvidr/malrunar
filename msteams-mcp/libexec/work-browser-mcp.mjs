@@ -74,10 +74,13 @@ const BIDI_URL = process.env.MALRUNAR_MSTEAMS_MCP_BIDI_URL || 'ws://127.0.0.1:92
 const EXTENSION_BROWSER = (process.env.MALRUNAR_MSTEAMS_MCP_BROWSER_MCP_BACKEND || 'bidi') === 'tail';
 const TAIL_MCP_URL = process.env.TAIL_MCP_URL || 'http://127.0.0.1:18790/mcp';
 
-// Errors that say the browser could not be reached at all: nothing was sent, so repeating is safe.
+// Errors from opening a session: the browser could not be reached at all, nothing was sent.
 const UNREACHED = /not connected|no browsers? connected|fetch failed|ECONNREFUSED|ECONNRESET|EPIPE|socket hang up|other side closed|BiDi connect timeout|Firefox BiDi is not reachable|terminated/i;
-// Errors that may also come after the request left (a response that never came back).
-const TRANSIENT = new RegExp(`${UNREACHED.source}|Timed out waiting for response|timed out`, 'i');
+// What the Tail server answers, before it passes anything on, when the extension is not connected.
+const REFUSED_UNSENT = /is not connected|no browsers? connected/i;
+// Errors that may also come after the request reached the browser (a connection that dropped, a response
+// that never came back): only a read can safely be asked again.
+const TRANSIENT = new RegExp(`${UNREACHED.source}|Timed out waiting for response|timed out|disconnected`, 'i');
 
 async function bidiSession(fn) {
   for (let attempt = 0; ; attempt++) {
@@ -123,20 +126,41 @@ async function tailSession(fn) {
   return connection(fn);
 }
 
+// What a tool may call without having changed anything (so that asking again does no harm).
+const READ_OPS = new Set(['kind', 'tabs', 'windows', 'checkAccess', 'cookies']);
+
 // One short-lived protocol session per call, with `ops` (the operations the tools need) on top of it.
-// A session that could not be opened, or a server that says the browser is not connected, is retried with
-// a growing pause; a request that may already have reached the page is only repeated for a read
-// (`mutating: false`): repeating a navigation, click or close would do it twice.
+// Retried, with a growing pause, when the session could not be opened (nothing was sent) or the Tail server
+// says before passing anything on that the extension is not connected. After that a failure may have come
+// after the browser acted, so it is repeated only for a read (`mutating: false`) and for a mutating call
+// that has not called anything but reads yet: repeating a navigation, click or close would do it twice.
 async function backend(fn, { mutating = false } = {}) {
   let last;
   for (let attempt = 0; attempt < 4; attempt++) {
     if (attempt) await sleep(400 * 2 ** (attempt - 1));
+    let entered = false, changed = false;
+    const guard = ops => !mutating ? ops : new Proxy(ops, {
+      get(target, name) {
+        const member = target[name];
+        if (typeof member !== 'function' || READ_OPS.has(name)) return member;
+        return (...args) => {
+          changed = true;
+          return member.apply(target, args);
+        };
+      },
+    });
     try {
-      return await (EXTENSION_BROWSER ? tailSession : bidiSession)(send => fn(EXTENSION_BROWSER ? tailOps(send) : bidiOps(send)));
+      return await (EXTENSION_BROWSER ? tailSession : bidiSession)(send => {
+        entered = true;
+        return fn(guard(EXTENSION_BROWSER ? tailOps(send) : bidiOps(send)));
+      });
     } catch (error) {
       last = error;
       const message = String(error?.message || error);
-      if (UNREACHED.test(message) || (!mutating && TRANSIENT.test(message))) continue;
+      const again = !entered ? UNREACHED.test(message)
+        : mutating ? !changed && REFUSED_UNSENT.test(message)
+          : TRANSIENT.test(message);
+      if (again) continue;
       throw error;
     }
   }
@@ -246,11 +270,9 @@ function bidiOps(send) {
     setTitlePreface: null,
     checkAccess: async () => true,
     async cookies(filter) {
-      const partition = {};
-      const r = await call('storage.getCookies', { filter: { ...(filter.domain ? { domain: filter.domain } : {}), ...(filter.name ? { name: filter.name } : {}) }, partition });
+      const r = await call('storage.getCookies', { filter: { ...(filter.domain ? { domain: filter.domain } : {}), ...(filter.name ? { name: filter.name } : {}) } });
       return r.cookies.map(c => ({ name: c.name, domain: c.domain, path: c.path, secure: c.secure, httpOnly: c.httpOnly, sameSite: c.sameSite,
-        expirationDate: c.expiry, session: c.expiry === undefined, valueLength: String(c.value?.value ?? '').length,
-        ...(filter.includeValues ? { value: c.value?.value } : {}) }));
+        expirationDate: c.expiry, session: c.expiry === undefined, valueLength: String(c.value?.value ?? '').length }));
     },
   };
 }
@@ -397,15 +419,19 @@ async function x11Target(args, { raise }) {
       return { id: target.id, tab, tabs, windows, ops };
     });
   } catch (error) {
-    // WebDriver BiDi off: the tools that need no page access still work on the first visible window.
     if (EXTENSION_BROWSER || !UNREACHED.test(String(error?.message))) throw error;
-    const choices = x11Windows();
-    if (!choices.length) throw new Error('No visible Firefox browser window.');
-    const choice = args.window_id ? choices.find(w => w.id === String(args.window_id)) : choices[0];
-    if (!choice) throw new Error('That window is not a visible Firefox browser window. Call browser_windows again.');
     process.stderr.write(`WebDriver BiDi unavailable (${error.message}); using the first visible window\n`);
-    return { id: choice.id, tab: null };
+    return firstX11Window(args);
   }
+}
+
+// WebDriver BiDi off: the tools that need no page access still work on the first visible window.
+function firstX11Window(args) {
+  const choices = x11Windows();
+  if (!choices.length) throw new Error('No visible Firefox browser window.');
+  const choice = args.window_id ? choices.find(w => w.id === String(args.window_id)) : choices[0];
+  if (!choice) throw new Error('That window is not a visible Firefox browser window. Call browser_windows again.');
+  return { id: choice.id, tab: null };
 }
 
 // A site on the extension's deny list must not be read through the display either.
@@ -602,8 +628,17 @@ async function navigate(args, url) {
     }, { mutating: true });
   } catch (error) {
     const message = String(error?.message || error);
-    const unreachable = !EXTENSION_BROWSER && UNREACHED.test(message);
-    if (!tab || !(REFUSED.test(message) || unreachable) || /deny list/i.test(message)) throw error;
+    if (!EXTENSION_BROWSER && !tab && UNREACHED.test(message)) {
+      // BiDi is optional and may be off: what a person does still works, only without waiting for the load.
+      process.stderr.write(`browser_navigate: BiDi unavailable (${message}); using the address bar\n`);
+      const { id } = firstX11Window(args);
+      focus(id);
+      run('xdotool', ['key', '--clearmodifiers', 'ctrl+l']);
+      run('xdotool', ['type', '--clearmodifiers', '--delay', '1', '--', url]);
+      run('xdotool', ['key', 'Return']);
+      return 'Done. Use browser_read for the page text (browser_screenshot only for visuals).';
+    }
+    if (!tab || !REFUSED.test(message) || /deny list/i.test(message)) throw error;
     process.stderr.write(`browser_navigate: ${message}; typing the URL into the address bar\n`);
     final = await urlBarNavigate(args, tab, url);
   }
@@ -627,7 +662,7 @@ function integer(value, name, min = 0, max = 10000) {
 
 const target = {
   window_id: { type: 'string', description: "The browser's own window id from browser_windows (default: the focused window)." },
-  tab_id: { type: 'integer', description: 'A tab id from browser_tabs (default: the active tab of the window).' },
+  tab_id: { type: ['integer', 'string'], description: 'A tab id from browser_tabs (default: the active tab of the window).' },
   tab_url: { type: 'string', description: 'The exact URL of a tab from browser_tabs.' },
 };
 const object = (properties = {}, required) => ({ type: 'object', properties, ...(required ? { required } : {}) });
@@ -653,7 +688,7 @@ const tools = [
   { name: 'browser_reload', description: 'Reload a tab and wait for the page to load.', inputSchema: object({ ...target, bypass_cache: { type: 'boolean' } }) },
   { name: 'browser_wait', description: 'Wait until a tab has finished loading and, optionally, until its URL contains url_contains, its text contains text, or a CSS selector matches. Returns the tab; says so when the time ran out.', inputSchema: object({ ...target, url_contains: { type: 'string' }, text: { type: 'string' }, selector: { type: 'string' }, timeout_ms: { type: 'integer', description: 'Default 30000, at most 120000.' } }) },
   { name: 'browser_eval', description: 'Run JavaScript in a page and return the JSON result. expression is a JavaScript expression (it may be a promise); for statements, pass function, a function expression such as "(a) => { ...; return a; }", with args. Runs in the page\'s content-script context; web pages only.', inputSchema: object({ ...target, expression: { type: 'string' }, function: { type: 'string' }, args: { type: 'array' } }) },
-  { name: 'browser_cookies', description: 'List cookies (metadata only: name, domain, path, flags, expiry, value length) for a url, domain or name. Values are returned only with include_values. The Tail backend needs the extension\'s cookies permission, which opens a request on the desktop the first time.', inputSchema: object({ url: { type: 'string' }, domain: { type: 'string' }, name: { type: 'string' }, include_values: { type: 'boolean' } }) },
+  { name: 'browser_cookies', description: 'List cookies (metadata only: name, domain, path, flags, expiry, value length; never the values) for a url, domain or name. The Tail backend needs the extension\'s cookies permission, which opens a request on the desktop the first time.', inputSchema: object({ url: { type: 'string' }, domain: { type: 'string' }, name: { type: 'string' } }) },
   { name: 'browser_download', description: 'Download the file at a URL through the signed-in browser and return where it was saved (see browser_file_text for the text of a document).', inputSchema: object({ ...target, url: { type: 'string' } }, ['url']) },
   { name: 'browser_upload', description: 'Put a local file into an <input type=file> of a page, chosen by a CSS selector, and fire its input and change events. The file is read on the machine of this MCP server (at most 8 MB). When a page refuses this, click its upload button and type the file path into the file dialog with browser_type.', inputSchema: object({ ...target, selector: { type: 'string' }, path: { type: 'string' } }, ['selector', 'path']) },
   { name: 'browser_health', description: 'Check the connection to the browser (and the Tail server and extension) and say what works.', inputSchema: object() },
@@ -834,7 +869,7 @@ async function call(name, args) {
     return text(tidy(typeof result === 'string' ? result : JSON.stringify(result ?? null)));
   }
   if (name === 'browser_cookies') {
-    const cookies = await backend(ops => ops.cookies({ url: args.url, domain: args.domain, name: args.name, includeValues: args.include_values === true }));
+    const cookies = await backend(ops => ops.cookies({ url: args.url, domain: args.domain, name: args.name }));
     return text(cookies);
   }
   if (name === 'browser_upload') {

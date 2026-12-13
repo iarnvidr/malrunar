@@ -176,7 +176,7 @@ It only exposes windows whose Firefox was started with the visible browser's pro
 | `browser_navigate`, `browser_new_tab`, `browser_new_window`, `browser_switch_tab`, `browser_close_tab`, `browser_close_window`, `browser_back`, `browser_forward`, `browser_reload` | Tab and window control. Any URL scheme works (`about:blank`, `about:newtab`, `file:`, `data:`, `view-source:`, ...); one the browser's API refuses (such as `about:preferences`) is typed into the address bar. The last tab and the last window are kept unless `force` is given |
 | `browser_screenshot`, `browser_click`, `browser_type`, `browser_key`, `browser_scroll` | The window as the person sees it, and input to it |
 | `browser_file_text`, `browser_download`, `browser_upload` | Read a document through the signed-in browser; save a file from a URL; put a local file into an `<input type=file>` (at most 8 MB) |
-| `browser_cookies` | Cookie metadata (name, domain, path, flags, expiry, value length); values only with `include_values` |
+| `browser_cookies` | Cookie metadata (name, domain, path, flags, expiry, value length). Values are never returned: they are session secrets |
 | `browser_health` | What can be reached: the browser, the Tail server and extension, the desktop windows |
 
 Every tool that acts on a page takes `window_id`, `tab_id` or `tab_url` (in that order of precedence) and, without
