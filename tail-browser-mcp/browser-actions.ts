@@ -70,6 +70,9 @@ async function ensureCookiePermission(): Promise<void> {
 
 export async function runBrowserAction(action: string, params: Params = {}): Promise<unknown> {
   switch (action) {
+    // Which extension answers: lets an MCP client tell "an older extension" from "a command switched off".
+    case "version":
+      return { version: browser.runtime.getManifest().version };
     case "windows": {
       const windows = await browser.windows.getAll({ populate: false, windowTypes: ["normal", "popup", "panel", "devtools"] });
       // With no focused window (the desktop's focus is elsewhere) the last focused one is the default target.

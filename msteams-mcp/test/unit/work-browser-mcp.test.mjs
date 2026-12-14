@@ -460,3 +460,116 @@ test('the BiDi backend lists windows by client window and opens about:blank', as
     assert.ok(bidi.commands.some(command => command.method === 'browsingContext.create' && command.params.type === 'tab'));
   } finally { w.close(); bidi.close(); }
 });
+
+// Two windows as seen on rk-vm: window 1 shows about:blank, window 7 is the one being worked in.
+const twoWindows = (windows, tabs) => ({
+  windows: windows.map(([id, focused, lastFocused]) => ({ id, focused, lastFocused, preface: '' })),
+  tabs: tabs.map(([id, windowId, url, lastAccessed, active = true]) => ({ id, windowId, url, title: url === 'about:blank' ? '' : `Page at ${url}`, active, status: 'complete', index: 0, lastAccessed })),
+});
+
+test('every default is the active tab of the focused window, even when another window was used later', async () => {
+  const { windows, tabs } = twoWindows([[1, false, false], [7, true, true]],
+    [[11, 1, 'about:blank', 500], [71, 7, 'https://example.com/seven', 90], [72, 7, 'https://example.com/other', 70, false]]);
+  const w = world({}, { windows, tabs });
+  try {
+    const listed = await w.json('browser_windows');
+    assert.equal(listed.find(x => x.window_id === '7').focused, true);
+    assert.match((await w.tool('browser_read'))[0].text, /Page at https:\/\/example\.com\/seven/);
+    assert.equal((await w.json('browser_reload', {})).tab_id, 71);
+    assert.equal((await w.json('browser_switch_tab', {})).tab_id, 71);
+    const closed = await w.json('browser_close_tab', {});
+    assert.equal(closed.closed.tab_id, 71);
+    assert.equal(closed.window_closed, false);
+    assert.equal(w.state().tabs.some(t => t.id === 11), true, 'the about:blank tab of window 1 stays');
+    assert.equal(w.state().windows.some(x => x.id === 1), true);
+  } finally { w.close(); }
+});
+
+test('with no focused window the last focused one is used, and then the most recently used active tab', async () => {
+  const lastFocused = twoWindows([[1, false, false], [7, false, true]], [[11, 1, 'about:blank', 500], [71, 7, 'https://example.com/seven', 90]]);
+  const a = world({}, lastFocused);
+  try {
+    assert.equal((await a.json('browser_reload', {})).tab_id, 71);
+    assert.equal((await a.json('browser_close_tab', {})).closed.tab_id, 71);
+  } finally { a.close(); }
+  const recent = twoWindows([[1, false, false], [7, false, false]], [[11, 1, 'about:blank', 50], [71, 7, 'https://example.com/seven', 90]]);
+  const b = world({}, recent);
+  try {
+    assert.equal((await b.json('browser_close_tab', {})).closed.tab_id, 71);
+  } finally { b.close(); }
+});
+
+test('when the browser reports focus on several windows the most recently used one wins; a tie closes nothing', async () => {
+  const both = twoWindows([[1, true, false], [7, true, true]], [[11, 1, 'about:blank', 50], [71, 7, 'https://example.com/seven', 90]]);
+  const a = world({}, both);
+  try {
+    assert.match((await a.tool('browser_read'))[0].text, /seven/);
+    assert.equal((await a.json('browser_close_tab', {})).closed.tab_id, 71);
+  } finally { a.close(); }
+  // Nothing tells the windows apart: reading may guess, closing must not.
+  const tie = twoWindows([[1, true, false], [7, true, true]], [[11, 1, 'about:blank', 0], [71, 7, 'https://example.com/seven', 0]]);
+  const b = world({}, tie);
+  try {
+    assert.ok((await b.tool('browser_read'))[0].text.length > 0);
+    const before = b.asked('browsingContext.close');
+    await assert.rejects(b.tool('browser_close_tab', {}), /nothing was closed.*tab_id 11.*tab_id 71/s);
+    assert.equal(b.asked('browsingContext.close'), before);
+    assert.equal(b.state().tabs.length, 2);
+    // Naming the tab is always enough.
+    assert.equal((await b.json('browser_close_tab', { tab_id: 71 })).closed.tab_id, 71);
+  } finally { b.close(); }
+});
+
+test('a refusal from this build says the tool is switched off; a bare one says the extension is older', async () => {
+  const off = world({ FAKE_DISABLED_TOOL: '1' });
+  try {
+    await assert.rejects(off.tool('browser_new_tab', { url: 'about:blank' }), error => {
+      assert.match(error.message, /switched off in its settings/);
+      assert.match(error.message, /'browser-action'/);
+      assert.doesNotMatch(error.message, /older than this MCP/);
+      return true;
+    });
+    const health = await off.json('browser_health');
+    assert.equal(health.extension_version, '2.0.23.4');
+    assert.match(health.extension_note, /switched off/);
+  } finally { off.close(); }
+  const old = world({ FAKE_OLD_EXTENSION: '1' });
+  try {
+    await assert.rejects(old.tool('browser_new_tab', { url: 'about:blank' }), error => {
+      assert.match(error.message, /older than this MCP/);
+      assert.match(error.message, /restart the work browser/);
+      return true;
+    });
+    const health = await old.json('browser_health');
+    assert.equal(health.extension_version, null);
+    assert.match(health.extension_note, /older than this MCP/);
+  } finally { old.close(); }
+  const current = world();
+  try {
+    assert.equal((await current.json('browser_health')).extension_version, '2.0.23.4');
+  } finally { current.close(); }
+});
+
+test('an extension that reports no window ids and no recency: reads guess, closing refuses', async () => {
+  const tabs = [[11, null, 'about:blank', 0], [71, null, 'https://example.com/seven', 0]].map(([id, windowId, url, lastAccessed]) =>
+    ({ id, windowId, url, title: `Page at ${url}`, active: true, status: 'complete', index: 0, lastAccessed }));
+  const w = world({ FAKE_OLD_EXTENSION: '1' }, { tabs, windows: [] });
+  try {
+    assert.ok((await w.tool('browser_read'))[0].text.length > 0);
+    await assert.rejects(w.tool('browser_close_tab', {}), /nothing was closed/);
+    assert.equal(w.state().tabs.length, 2);
+    assert.equal((await w.json('browser_close_tab', { tab_url: 'https://example.com/seven' })).closed.tab_id, 71);
+  } finally { w.close(); }
+});
+
+test('when the browser cannot tell the windows apart the desktop\'s keyboard focus decides', async () => {
+  // Both windows flagged focused, nothing used more recently; the fake desktop has window 2 in front.
+  const { windows, tabs } = twoWindows([[1, true, false], [2, true, true]], [[11, 1, 'about:blank', 0], [21, 2, 'https://example.com/two', 0]]);
+  const w = world({}, { windows, tabs });
+  try {
+    assert.match((await w.tool('browser_read'))[0].text, /two/);
+    assert.equal((await w.json('browser_close_tab', {})).closed.tab_id, 21);
+    assert.equal(w.state().tabs.some(t => t.id === 11), true);
+  } finally { w.close(); }
+});
+

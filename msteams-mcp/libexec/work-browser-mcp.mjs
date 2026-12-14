@@ -127,7 +127,7 @@ async function tailSession(fn) {
 }
 
 // What a tool may call without having changed anything (so that asking again does no harm).
-const READ_OPS = new Set(['kind', 'tabs', 'windows', 'checkAccess', 'cookies']);
+const READ_OPS = new Set(['kind', 'tabs', 'windows', 'checkAccess', 'cookies', 'extensionVersion']);
 
 // One short-lived protocol session per call, with `ops` (the operations the tools need) on top of it.
 // Retried, with a growing pause, when the session could not be opened (nothing was sent) or the Tail server
@@ -212,6 +212,7 @@ function tailOps(send) {
     // The extension puts this in front of the window's title; the X window that gets it is that window.
     setTitlePreface: (windowId, text) => act('update-window', { windowId: num(windowId), titlePreface: text }),
     async checkAccess(tab) { return (await act('check-access', { tabId: num(tab.id) })).allowed !== false; },
+    async extensionVersion() { return (await act('version')).version ?? null; },
     cookies: filter => act('cookies', filter),
   };
 }
@@ -269,6 +270,7 @@ function bidiOps(send) {
     focusWindow: null,
     setTitlePreface: null,
     checkAccess: async () => true,
+    extensionVersion: async () => null,
     async cookies(filter) {
       const r = await call('storage.getCookies', { filter: { ...(filter.domain ? { domain: filter.domain } : {}), ...(filter.name ? { name: filter.name } : {}) } });
       return r.cookies.map(c => ({ name: c.name, domain: c.domain, path: c.path, secure: c.secure, httpOnly: c.httpOnly, sameSite: c.sameSite,
@@ -277,15 +279,28 @@ function bidiOps(send) {
   };
 }
 
+const REFUSAL = /disabled in extension settings|not known to this extension|Unknown browser action|unknown command|Invalid arguments|Tool .* not found|MCP error -32602/i;
+// A Tail extension from this build names itself in its refusals ("... Tail extension 2.0.23.4)"); an older one
+// has no browser-action command, finds no tool for it and answers with the bare "disabled in extension settings".
+const SELF_NAMED = /Tail extension (\d[\w.]*)/;
+
 function extensionTooOld(error) {
-  return /disabled in extension settings|Unknown browser action|unknown command|Invalid arguments|Tool .* not found|MCP error -32602/i.test(String(error?.message || error));
+  return REFUSAL.test(String(error?.message || error));
 }
 
 // A clear message for the failures an agent cannot work around itself.
 async function explain(error) {
   const message = String(error?.message || error);
   if (extensionTooOld(error) && EXTENSION_BROWSER) {
-    return `${message}\nThe Tail extension or server in the browser is older than this MCP (it has no browser-action command). Install the newer tail-browser-mcp component and restart the browser so it loads the new extension.`;
+    const named = SELF_NAMED.exec(message);
+    const tool = /\(tool '([\w-]+)'/.exec(message)?.[1];
+    if (named && /disabled in extension settings/i.test(message)) {
+      return `${message}\nThe Tail extension (${named[1]}) has this tool switched off in its settings. Open the extension's options in the work browser and enable ${tool ? `'${tool}'` : 'it'}.`;
+    }
+    if (named) {
+      return `${message}\nThe Tail extension (${named[1]}) does not know this command. The MCP and the extension come from different builds; install the matching tail-browser-mcp component and restart the browser.`;
+    }
+    return `${message}\nThe Tail extension running in the browser is older than this MCP: it does not report a version and has no browser-action command, so it refuses the new commands. The newer extension is installed only when the browser starts, so restart the work browser (its profile may already hold the new extension file) or install the newer tail-browser-mcp component.`;
   }
   if (!EXTENSION_BROWSER || !UNREACHED.test(message)) return message;
   const health = await tailHealth();
@@ -311,24 +326,34 @@ const scheme = url => (/^([a-z][a-z0-9+.-]*):/i.exec(url)?.[1] || 'unknown').toL
 
 const byRecent = (a, b) => (b.lastAccessed || 0) - (a.lastAccessed || 0);
 
-// The window the person is working in: the focused one, else the last one that was, else (when the
-// browser cannot say) the window of the most recently used active tab.
-function defaultWindowId(tabs, windows) {
-  const known = new Set(tabs.map(t => t.windowId).filter(Boolean));
-  if (windows) {
-    const live = windows.filter(w => known.has(w.id) || !known.size);
-    const pick = live.find(w => w.focused) || live.find(w => w.lastFocused) || (live.length === 1 ? live[0] : null);
-    if (pick) return pick.id;
-  }
-  if (known.size === 1) return [...known][0];
-  const active = tabs.filter(t => t.active).sort(byRecent)[0];
-  return active?.windowId ?? null;
-}
-
 const activeTabOf = (tabs, windowId) => {
   const inWindow = tabs.filter(t => t.windowId === windowId);
   return inWindow.find(t => t.active) || inWindow.sort(byRecent)[0];
 };
+
+// The window the person is working in, and whether that is certain. The browser's focus flag decides when
+// exactly one window has it; when none or several do (a desktop without a window manager reports focus
+// loosely), the last-focused window is next, then the window whose active tab was used most recently.
+// `sure` is false when two candidates cannot be told apart: a read may still guess, a close must not.
+function pickWindow(tabs, windows) {
+  const known = new Set(tabs.map(t => t.windowId).filter(Boolean));
+  const live = windows ? windows.filter(w => known.has(w.id) || !known.size) : [...known].map(id => ({ id }));
+  if (live.length === 1) return { id: live[0].id, sure: true };
+  if (!live.length) {
+    // The tabs say nothing about windows: the most recently used active tab is the best guess.
+    const active = tabs.filter(t => t.active).sort(byRecent);
+    return { id: null, sure: active.length <= 1 || (active[0].lastAccessed || 0) > (active[1].lastAccessed || 0) };
+  }
+  let pool = live.filter(w => w.focused);
+  if (pool.length === 1) return { id: pool[0].id, sure: true };
+  if (!pool.length) pool = live.filter(w => w.lastFocused);
+  if (pool.length === 1) return { id: pool[0].id, sure: true };
+  if (!pool.length) pool = live;
+  const used = w => activeTabOf(tabs, w.id)?.lastAccessed || 0;
+  const ranked = [...pool].sort((x, y) => used(y) - used(x));
+  return { id: ranked[0].id, sure: used(ranked[0]) > used(ranked[1]) };
+}
+const defaultWindowId = (tabs, windows) => pickWindow(tabs, windows).id;
 
 // tab_id, then tab_url, then window_id (the active tab of that window), else the active tab of the
 // focused window. window_id is the browser's own window id; the id of an X window from an earlier
@@ -339,26 +364,34 @@ async function resolveTab(ops, args) {
   if (args.tab_id !== undefined && args.tab_id !== null && args.tab_id !== '') {
     const tab = tabs.find(t => t.id === String(args.tab_id));
     if (!tab) throw new Error(`No tab with id ${args.tab_id}. Call browser_tabs for the current ones.`);
-    return { tab, tabs };
+    return { tab, tabs, sure: true };
   }
   if (args.tab_url) {
     const matches = tabs.filter(t => t.url === args.tab_url);
     const tab = matches.find(t => t.active) || matches[0];
     if (!tab) throw new Error('No browser tab matches that URL');
-    return { tab, tabs };
+    return { tab, tabs, sure: true };
   }
   const windows = await ops.windows();
   let windowId;
+  let sure = true;
   if (args.window_id !== undefined && args.window_id !== null && args.window_id !== '') {
     windowId = String(args.window_id);
     if (!tabs.some(t => t.windowId === windowId)) {
       windowId = await windowIdOfX11(ops, windowId, tabs, windows);
       if (!windowId) throw new Error(`No browser window with id ${args.window_id}. Call browser_windows for the current ones.`);
     }
-  } else windowId = defaultWindowId(tabs, windows);
-  const tab = windowId === null ? (tabs.find(t => t.active) || tabs[0]) : activeTabOf(tabs, windowId);
+  } else {
+    ({ id: windowId, sure } = pickWindow(tabs, windows));
+    if (!sure) {
+      // The browser cannot say which window is in use; the desktop can: the window with the keyboard focus.
+      const focused = await windowWithKeyboardFocus(ops, tabs, windows);
+      if (focused) { windowId = focused; sure = true; }
+    }
+  }
+  const tab = windowId === null ? ([...tabs].filter(t => t.active).sort(byRecent)[0] || tabs[0]) : activeTabOf(tabs, windowId);
   if (!tab) throw new Error('That browser window has no tabs.');
-  return { tab, tabs, windows };
+  return { tab, tabs, windows, sure };
 }
 
 // ---- The browser window on the X display ---------------------------------------------------------
@@ -404,6 +437,11 @@ async function windowIdOfX11(ops, x11Id, tabs, windows) {
     try { if ((await x11ForWindow(ops, id, activeTabOf(tabs, id))).id === x11Id) return id; } catch { /* try the next */ }
   }
   return null;
+}
+
+// The browser window that has the keyboard focus on the desktop, or null when that cannot be found out.
+async function windowWithKeyboardFocus(ops, tabs, windows) {
+  try { return (await windowIdOfX11(ops, run('xdotool', ['getactivewindow']).trim(), tabs, windows)) || null; } catch { return null; }
 }
 
 // Tools that act on the display. `raise` brings the tab's window to the front first (input does need it).
@@ -806,7 +844,13 @@ async function call(name, args) {
   }
   if (name === 'browser_close_tab') {
     const closed = await backend(async ops => {
-      const { tab, tabs } = await resolveTab(ops, args);
+      const { tab, tabs, sure } = await resolveTab(ops, args);
+      // Closing is not undoable: with no tab named, only the active tab of the focused window will do, and only
+      // when the browser leaves no doubt which window that is.
+      if (!sure) {
+        const choices = tabs.filter(t => t.active).map(t => `tab_id ${t.id} (window ${t.windowId ?? '?'}: ${t.url || 'blank'})`).join('; ');
+        throw new Error(`Several windows are open and the browser does not say which one you are working in, so nothing was closed. Name the tab: pass tab_id, tab_url or window_id. Active tabs: ${choices}.`);
+      }
       const last = tabs.length === 1;
       const lastInWindow = tabs.filter(t => t.windowId === tab.windowId).length === 1;
       if (last && args.force !== true) throw new Error('That is the last tab of the browser; closing it would close the browser. Open another tab first, or pass force.');
@@ -961,7 +1005,20 @@ async function health() {
     report.tail_server = { url: TAIL_MCP_URL, reachable: tail.reachable, ...(tail.error ? { error: tail.error } : {}), browsers: tail.browsers.map(b => b.browserId) };
   }
   try {
-    const { tabs, windows } = await backend(async ops => ({ tabs: await ops.tabs(), windows: await ops.windows() }));
+    const { tabs, windows, version } = await backend(async ops => ({
+      tabs: await ops.tabs(), windows: await ops.windows(),
+      // Refused by an extension from before the browser-action command: it names no version.
+      version: await ops.extensionVersion().catch(error => {
+        if (!extensionTooOld(error)) throw error;
+        const named = SELF_NAMED.exec(String(error.message));
+        return named ? { switchedOff: named[1] } : null;
+      }),
+    }));
+    if (EXTENSION_BROWSER) {
+      report.extension_version = typeof version === 'string' ? version : version?.switchedOff ?? null;
+      if (version?.switchedOff) report.extension_note = "The browser-action tool is switched off in the Tail extension's settings: enable it in the extension's options.";
+      else if (!version) report.extension_note = 'The Tail extension running in the browser is older than this MCP (no browser-action command): restart the work browser so it loads the installed extension. Window and tab control stays limited until then.';
+    }
     report.tabs = tabs.length;
     report.windows = windows ? windows.length : new Set(tabs.map(t => t.windowId).filter(Boolean)).size;
     report.window_control = windows !== null;

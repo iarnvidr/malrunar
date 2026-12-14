@@ -35,7 +35,7 @@ names = set(z.namelist())
 for need in ('manifest.json', 'dist/background.js', 'dist/options.js', 'options.html'):
     assert need in names, f'xpi lacks {need}'
 manifest = json.loads(z.read('manifest.json'))
-assert manifest['version'] == '2.0.23.3', manifest['version']
+assert manifest['version'] == '2.0.23.4', manifest['version']
 assert 'http://127.0.0.1/*' in manifest['permissions']
 # Page access is granted with the extension, not by a dialog nobody sees: one broad host permission.
 assert '<all_urls>' in manifest['permissions'] and '<all_urls>' not in manifest.get('optional_permissions', [])
@@ -44,6 +44,22 @@ background = z.read('dist/background.js').decode()
 assert f'config.browserId = "{sys.argv[2]}"' in background, 'browser id not baked in'
 assert 'browser-action-result' in background, 'the browser-action command is missing'
 assert '"<all_urls>"' in background and 'Page scripts cannot run in this page' in background, 'the scheme check is missing'
+# Every command the server can send is known to the extension and enabled by default. A command with no tool id
+# is refused as "disabled in extension settings", and a tool with no entry has no default switch (settings that
+# are not stored count as on, but only for tools the extension lists).
+import re
+block = re.search(r'COMMAND_TO_TOOL_ID = \{(.*?)\n\s*\};', background, re.S)
+assert block, 'COMMAND_TO_TOOL_ID not found in the bundle'
+mapping = dict(re.findall(r'"([a-z-]+)":\s*"([a-z-]+)"', block.group(1)))
+listed = re.search(r'AVAILABLE_TOOLS = \[(.*?)\n\s*\];', background, re.S)
+assert listed, 'AVAILABLE_TOOLS not found in the bundle'
+tools = set(re.findall(r'\bid:\s*"([a-z-]+)"', listed.group(1)))
+for command in ('open-tab', 'close-tabs', 'get-tab-list', 'get-tab-content', 'evaluate-script', 'browser-action'):
+    assert command in mapping, f'no tool id for the command {command}'
+unlisted = {c: t for c, t in mapping.items() if t not in tools}
+assert not unlisted, f'commands whose tool is not in AVAILABLE_TOOLS (no default switch): {unlisted}'
+assert 'disabled in extension settings (tool' in background and 'is not known to this extension' in background, 'the refusal does not name the extension version'
+assert 'case "version":' in background, 'the version action is missing'
 PY
 
 echo '== server and client round trip (pinned node image)'
