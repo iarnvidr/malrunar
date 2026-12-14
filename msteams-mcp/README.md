@@ -179,6 +179,9 @@ It only exposes windows whose Firefox was started with the visible browser's pro
 | `browser_cookies` | Cookie metadata (name, domain, path, flags, expiry, value length). Values are never returned: they are session secrets |
 | `browser_health` | What can be reached: the browser, the Tail server and extension, the desktop windows |
 
+With WebDriver BiDi a tab id is only valid within the call that returned it (Firefox scopes browsing context ids to a
+protocol session), so there use `tab_url` or `window_id` to name a tab in a later call; with the Tail backend tab ids last.
+
 Every tool that acts on a page takes `window_id`, `tab_id` or `tab_url` (in that order of precedence) and, without
 them, uses the active tab of the focused window. A `window_id` that is an X window id, as returned by earlier
 versions of `browser_windows`, still works.

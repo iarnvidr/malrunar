@@ -229,11 +229,11 @@ function bidiOps(send) {
       const { contexts } = await call('browsingContext.getTree', { maxDepth: 0 });
       const tabs = [];
       for (const [index, c] of contexts.entries()) {
-        let title = '', visibility = '';
-        try { [title, visibility] = JSON.parse(await evaluate(c.context, 'JSON.stringify([document.title, document.visibilityState])')); }
+        let title = '', visibility = '', ready = '';
+        try { [title, visibility, ready] = JSON.parse(await evaluate(c.context, 'JSON.stringify([document.title, document.visibilityState, document.readyState])')); }
         catch { /* a tab mid-navigation, or a page scripts cannot run in */ }
         tabs.push({ id: c.context, windowId: asId(c.clientWindow), url: c.url || '', title, active: visibility === 'visible',
-          status: 'complete', index, lastAccessed: 0 });
+          status: ready && ready !== 'complete' ? 'loading' : 'complete', index, lastAccessed: 0 });
       }
       return tabs;
     },
@@ -586,29 +586,33 @@ function checkUrl(url, name = 'url') {
   return url.trim();
 }
 
-// Wait until a tab has loaded; `until(tab)` adds a condition (such as a URL that changed).
-async function waitForTab(tabId, timeoutMs, until = () => true) {
+// Wait until a tab has loaded; `until(tab)` adds a condition (such as a URL that changed). `locate(tabs)`
+// finds the tab again each time. Do it inside the session that made the tab: with WebDriver BiDi a browsing
+// context id is only valid in the session that saw it (`locate` may fall back to the URL for later sessions).
+async function settle(ops, locate, timeoutMs, until = () => true) {
   const deadline = Date.now() + timeoutMs;
-  let tab;
   for (;;) {
-    tab = await backend(async ops => (await ops.tabs()).find(t => t.id === tabId));
+    const tab = locate(await ops.tabs());
     if (!tab) throw new Error('The browser tab closed');
     if (tab.status === 'complete' && until(tab)) return tab;
     if (Date.now() >= deadline) return { ...tab, timedOut: true };
     await sleep(300);
   }
 }
+const byId = id => tabs => tabs.find(t => t.id === id);
+
+// How a later call (another session) names the tab: its id, or on BiDi its window's active tab.
+const nameTab = tab => (EXTENSION_BROWSER ? { tab_id: tab.id } : tab.windowId ? { window_id: tab.windowId } : { tab_url: tab.url });
 
 // Type the URL into the address bar of the tab's window: what a person does, and the only way to
 // open pages the extension API refuses.
 async function urlBarNavigate(args, tab, url) {
-  const target = await x11Target({ tab_id: tab.id }, { raise: true });
+  const target = await x11Target(nameTab(tab), { raise: true });
   focus(target.id);
   run('xdotool', ['key', '--clearmodifiers', 'ctrl+l']);
   run('xdotool', ['type', '--clearmodifiers', '--delay', '1', '--', url]);
   run('xdotool', ['key', 'Return']);
-  const settled = await waitForTab(tab.id, 20000, current => current.url !== tab.url || current.url === url);
-  return settled;
+  return backend(ops => settle(ops, tabs => byId(tab.id)(tabs) || tabs.find(t => t.url === url), 20000, current => current.url !== tab.url || current.url === url));
 }
 
 async function navigate(args, url) {
@@ -620,11 +624,11 @@ async function navigate(args, url) {
       const tabs = await ops.tabs();
       if (!tabs.length) {
         const created = await ops.newWindow(url);
-        return { id: created.tabId };
+        return (await ops.tabs()).find(t => t.id === created.tabId) || null;
       }
       tab = (await resolveTab(ops, args)).tab;
       await ops.navigate(tab)(url);
-      return tab;
+      return byId(tab.id)(await ops.tabs()) || null;
     }, { mutating: true });
   } catch (error) {
     const message = String(error?.message || error);
@@ -644,8 +648,7 @@ async function navigate(args, url) {
   }
   const file = await waitForNewDownload(before, 2500);
   if (file) return `That URL downloaded a file (${file.split('/').pop()}) instead of opening a page. Use browser_file_text with the same URL to read its text.`;
-  const now = final?.id ? await backend(async ops => (await ops.tabs()).find(t => t.id === final.id)).catch(() => null) : null;
-  return `Loaded. Use browser_read to get the page text.${now ? `\n${describeTab(now)}` : ''}`;
+  return `Loaded. Use browser_read to get the page text.${final?.url ? `\n${describeTab(final)}` : ''}`;
 }
 
 const describeTab = tab => JSON.stringify({ tab_id: tab.id, window_id: tab.windowId, url: tab.url, title: tab.title, active: tab.active, status: tab.status });
@@ -772,26 +775,33 @@ async function call(name, args) {
       let windowId = args.window_id === undefined ? undefined : String(args.window_id);
       if (windowId === undefined) {
         const tabs = await ops.tabs();
-        if (!tabs.length) return { ...(await ops.newWindow(url)), tabId: undefined, id: undefined, window: true };
+        if (!tabs.length) {
+          const window = await ops.newWindow(url);
+          return { tab: await settle(ops, byId(window.tabId), 30000), id: window.id };
+        }
         windowId = defaultWindowId(tabs, await ops.windows()) ?? undefined;
       }
-      try { return await ops.createTab({ url, windowId, active: args.background !== true }); }
+      let made, pendingUrl;
+      try { made = await ops.createTab({ url, windowId, active: args.background !== true }); }
       catch (error) {
         // A URL the browser API refuses to open in a new tab: open a blank one and type the URL.
         if (!REFUSED.test(String(error?.message))) throw error;
-        return { ...(await ops.createTab({ url: 'about:blank', windowId, active: true })), pendingUrl: url };
+        made = await ops.createTab({ url: 'about:blank', windowId, active: true });
+        pendingUrl = url;
       }
+      const tab = args.wait !== false && !pendingUrl ? await settle(ops, byId(made.id), 30000) : byId(made.id)(await ops.tabs());
+      return { tab, pendingUrl };
     }, { mutating: true });
-    let tab = created.id ? { id: created.id } : null;
-    if (created.pendingUrl && tab) await urlBarNavigate({ tab_id: tab.id }, { id: tab.id, url: 'about:blank' }, created.pendingUrl);
-    if (tab && args.wait !== false) tab = await waitForTab(tab.id, 30000);
-    else if (tab) tab = await backend(async ops => (await ops.tabs()).find(t => t.id === tab.id));
+    let { tab } = created;
+    if (created.pendingUrl && tab) tab = await urlBarNavigate(args, tab, created.pendingUrl);
     return text(tab ? publicTab(tab) : { window_id: created.id });
   }
   if (name === 'browser_new_window') {
     const url = checkUrl(args.url ?? 'about:blank');
-    const created = await backend(ops => ops.newWindow(url), { mutating: true });
-    const tab = created.tabId ? await waitForTab(created.tabId, 30000) : null;
+    const { created, tab } = await backend(async ops => {
+      const created = await ops.newWindow(url);
+      return { created, tab: created.tabId ? await settle(ops, byId(created.tabId), 30000) : null };
+    }, { mutating: true });
     return text({ window_id: created.id, ...(tab ? publicTab(tab) : {}) });
   }
   if (name === 'browser_close_tab') {
@@ -827,14 +837,14 @@ async function call(name, args) {
     return text(publicTab(tab));
   }
   if (name === 'browser_back' || name === 'browser_forward' || name === 'browser_reload') {
-    const tabId = await backend(async ops => {
+    const settled = await backend(async ops => {
       const { tab } = await resolveTab(ops, args);
       if (name === 'browser_reload') await ops.reload(tab, args.bypass_cache === true);
       else await ops.history(tab, name === 'browser_back' ? -1 : 1);
-      return tab.id;
+      await sleep(300); // The tab reports its old status until the navigation has begun.
+      return settle(ops, byId(tab.id), 30000);
     }, { mutating: true });
-    await sleep(300); // The tab reports its old status until the navigation has begun.
-    return text(publicTab(await waitForTab(tabId, 30000)));
+    return text(publicTab(settled));
   }
   if (name === 'browser_wait') {
     const timeout = Math.min(Math.max(Number(args.timeout_ms ?? 30000) || 30000, 1000), 120000);

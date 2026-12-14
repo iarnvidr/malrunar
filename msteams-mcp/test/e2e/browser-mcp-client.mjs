@@ -58,10 +58,13 @@ await call('browser_navigate', { url: 'about:blank' });
 const blank = JSON.parse((await call('browser_tabs'))[0].text);
 assert(blank.some(tab => tab.url === 'about:blank'), 'browser_navigate did not open about:blank');
 assert((await call('browser_read'))[0].text.includes('URL: about:blank'), 'browser_read of about:blank');
+const tabsBefore = JSON.parse((await call('browser_tabs'))[0].text).length;
 const opened = JSON.parse((await call('browser_new_tab', { url: first }))[0].text);
 assert(opened.url === first && opened.tab_id !== undefined, 'browser_new_tab did not open the fixture');
-await call('browser_close_tab', { tab_id: opened.tab_id });
-assert(!JSON.parse((await call('browser_tabs'))[0].text).some(tab => String(tab.tab_id) === String(opened.tab_id)), 'browser_close_tab left the tab open');
+assert(JSON.parse((await call('browser_tabs'))[0].text).length === tabsBefore + 1, 'browser_new_tab did not add a tab');
+// With WebDriver BiDi a tab id is only valid within one call, so name the (active, new) tab by its URL.
+await call('browser_close_tab', { tab_url: first });
+assert(JSON.parse((await call('browser_tabs'))[0].text).length === tabsBefore, 'browser_close_tab left the tab open');
 let refused = false;
 try { await call('browser_navigate', { url: 'not a url' }); } catch (error) { refused = /needs a scheme/.test(error.message); }
 assert(refused, 'browser_navigate accepted something that is not a URL');
