@@ -17,7 +17,7 @@ if not re.fullmatch(r'[A-Za-z0-9_.-]{1,64}', browser_id):
     raise SystemExit('browser id must match [A-Za-z0-9_.-]{1,64}')
 manifest = root / 'firefox-extension/manifest.json'
 data = json.loads(manifest.read_text())
-data['version'] = '2.0.23.3'
+data['version'] = '2.0.23.4'
 # The extension must reach its loopback health probe before any site is approved.
 data['permissions'].append('http://127.0.0.1/*')
 # Page access, tab screenshots and pages other than http(s) all need the one broad host permission. It is
@@ -188,7 +188,7 @@ replace(root / 'mcp-server/browser-api.ts', '  async evaluateScript(\n    browse
         '    return message.result;\n  }\n\n  async evaluateScript(\n    browserId: string,')
 replace(root / 'mcp-server/mcp-tools.ts', '  return mcpServer;\n}', '''  mcpServer.tool(
     "browser-action",
-    "Window and tab control that needs no page access. action is one of: windows, get-tab, focus-tab, create-tab, update-tab, reload, back, forward, create-window, update-window, close-window, check-access, cookies. Returns JSON.",
+    "Window and tab control that needs no page access. action is one of: windows, get-tab, focus-tab, create-tab, update-tab, reload, back, forward, create-window, update-window, close-window, check-access, cookies, version. Returns JSON.",
     {
       browserId: browserIdSchema,
       action: z.string().max(40),
@@ -205,3 +205,28 @@ replace(root / 'mcp-server/mcp-tools.ts', '  return mcpServer;\n}', '''  mcpServ
 
   return mcpServer;
 }''')
+
+# 3. The extension says why it refuses a command. An extension from before `browser-action` has no tool id for
+# it and answers with the bare "disabled in extension settings"; this one names its version and the tool,
+# so an MCP client can tell "an older extension is still running" from "the tool is switched off".
+replace(handler, "throw new Error(`Command '${req.cmd}' is disabled in extension settings`);",
+        "const toolId = COMMAND_TO_TOOL_ID[req.cmd];\n"
+        "      const version = browser.runtime.getManifest().version;\n"
+        "      throw new Error(\n"
+        "        toolId\n"
+        "          ? `Command '${req.cmd}' is disabled in extension settings (tool '${toolId}'; Tail extension ${version})`\n"
+        "          : `Command '${req.cmd}' is not known to this extension (Tail extension ${version})`\n"
+        "      );")
+
+# 4. Every command the server can send must be known to the extension and enabled by default: a command that is
+# missing from COMMAND_TO_TOOL_ID is refused as "disabled", and a tool missing from AVAILABLE_TOOLS has no
+# default switch. The build stops here instead of shipping an MCP that cannot reach its own extension.
+messages = (root / 'common/server-messages.ts').read_text()
+config_text = (root / 'firefox-extension/extension-config.ts').read_text()
+commands = sorted(set(re.findall(r'cmd:\s*"([a-z-]+)"', messages)))
+mapping = dict(re.findall(r'^\s*"([a-z-]+)":\s*"([a-z-]+)",?\s*$', config_text[config_text.index('COMMAND_TO_TOOL_ID'):], re.M))
+tools = set(re.findall(r'^\s*id:\s*"([a-z-]+)",', config_text[:config_text.index('COMMAND_TO_TOOL_ID')], re.M))
+missing = [c for c in commands if c not in mapping or mapping[c] not in tools]
+if not commands or 'browser-action' not in commands or missing:
+    raise SystemExit(f'Tail source changed: commands without an enabled tool: {missing or "all (none found)"}')
+

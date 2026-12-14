@@ -183,8 +183,10 @@ With WebDriver BiDi a tab id is only valid within the call that returned it (Fir
 protocol session), so there use `tab_url` or `window_id` to name a tab in a later call; with the Tail backend tab ids last.
 
 Every tool that acts on a page takes `window_id`, `tab_id` or `tab_url` (in that order of precedence) and, without
-them, uses the active tab of the focused window. A `window_id` that is an X window id, as returned by earlier
-versions of `browser_windows`, still works.
+them, uses the active tab of the focused window. When the browser flags no window or several as focused, the last
+focused window and then the window whose active tab was used most recently decide; if even that leaves two windows
+tied, reading and navigating still use the best guess but `browser_close_tab` closes nothing and lists the active tabs
+to choose from. A `window_id` that is an X window id, as returned by earlier versions of `browser_windows`, still works.
 
 **Which X window is a browser window.** With the Tail backend, `browser-mcp` asks the browser to put a short unique
 word in front of one window's title, finds the X window that shows it, and removes the word again; the answer is
@@ -202,8 +204,11 @@ Reading page text needs the browser started with a BiDi port; with the work-brow
 `MALRUNAR_WORK_BROWSER_ARGS=--remote-debugging-port=9222`. (Port 9222 is Firefox's remote agent on the
 loopback interface of the container; do not publish it.) With the Tail backend the page is read through that
 extension instead; window control, cookies and the window marker need the extension of `tail-browser-mcp`
-2.0.23.3 or newer (an older one still reads, navigates over http(s) and lists tabs, and the error says what is
-missing). The extension then holds the "access data for all websites" permission from install, so no dialog is
+2.0.23.4 or newer (an older one still reads, navigates over http(s) and lists tabs, and the error says what is
+missing). The extension is replaced only when the browser starts, so after an upgrade restart the work browser;
+`browser_health` reports `extension_version` and says whether the extension is older or has the tool switched off.
+The extension refuses a command whose tool is switched off in its options with a message that names the tool and its
+version; an older extension answers with the bare "disabled in extension settings", which the MCP reads as "older". The extension then holds the "access data for all websites" permission from install, so no dialog is
 needed on the desktop the first time a page is read; `cookies` stays an optional permission that asks once. The
 unit tests (`test/unit/work-browser-mcp.test.mjs`) run it against a modelled browser and a fake X display; the
 smoke test runs it against the real work browser under a virtual display.

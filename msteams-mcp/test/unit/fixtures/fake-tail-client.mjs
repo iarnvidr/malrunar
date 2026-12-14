@@ -5,6 +5,8 @@
 // and every request is appended to its `log` so tests can see what was (and was not) asked of the browser.
 //   FAKE_FAIL_CONNECTIONS=n  the first n sessions fail as if no browser were connected
 //   FAKE_TIMEOUT_ONCE=m      the first request with method m (or action m) is carried out and then reports a timeout
+//   FAKE_DISABLED_TOOL=1     the extension of this build with its browser-action tool switched off (names itself in the refusal)
+//   FAKE_OLD_EXTENSION=1     an extension from before browser-action: the bare "disabled in extension settings"
 //   FAKE_RESET_ONCE=m        the same, but the connection is reported reset (an error that looks like "nothing was sent")
 import { readFileSync, writeFileSync } from 'node:fs';
 
@@ -73,7 +75,10 @@ export async function connection(fn) {
     if (method !== 'extension.action') throw new Error(`Unsupported extension operation: ${method}`);
     const p = params.params || {};
     if (process.env.FAKE_OLD_EXTENSION) throw new Error("Command 'browser-action' is disabled in extension settings");
+    // This build's extension: it names itself and the tool, so a client can tell "switched off" from "older".
+    if (process.env.FAKE_DISABLED_TOOL) throw new Error("Command 'browser-action' is disabled in extension settings (tool 'browser-action'; Tail extension 2.0.23.4)");
     switch (params.action) {
+      case 'version': return finish({ version: '2.0.23.4' });
       case 'windows': return finish(state.windows.map(w => ({ id: w.id, focused: w.focused, lastFocused: w.lastFocused, state: 'normal', type: 'normal', incognito: false })));
       case 'check-access': return finish({ allowed: !tab(p.tabId).url.includes('denied.example'), url: tab(p.tabId).url });
       case 'focus-tab': {
