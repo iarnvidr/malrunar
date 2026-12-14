@@ -91,6 +91,13 @@ func (m *MalrunarCi) checksOutput(ctx context.Context, source *dagger.Directory)
 		return "", err
 	}
 	out.WriteString(result)
+	// The work-browser MCP against a modelled browser and a fake X display: multi-window selection, pages
+	// that are not web pages, navigation to any scheme, retries. It needs no browser and no desktop.
+	_, result, err = runCheck(ctx, "work-browser-mcp", node, []string{"sh", "-ec", "node --test msteams-mcp/test/unit/work-browser-mcp.test.mjs"})
+	if err != nil {
+		return "", err
+	}
+	out.WriteString(result)
 	return out.String(), nil
 }
 

@@ -6,8 +6,8 @@
 #   tail.xpi              Firefox extension, registers with the server as browser id TAIL_BROWSER_ID
 #   TAIL-LICENSE, THIRD-PARTY-LICENSES.txt, SOURCE.txt   licence notices (the bundles also keep esbuild's inline legal comments)
 # Consumers copy it into their own image: COPY --from=<this image> / /
-# The source is patched by prepare-tail.py (structured tab metadata, tab reuse for navigation,
-# fixed browser id). Everything is pinned: Tail by commit (asserted), node image by digest, apt by
+# The source is patched by prepare-tail.py (structured tab metadata, tab reuse for navigation, no
+# "null/*" permission request for pages without an origin, window/tab/cookie actions, fixed browser id). Everything is pinned: Tail by commit (asserted), node image by digest, apt by
 # a snapshot.debian.org timestamp, npm packages by Tail's lockfiles (`npm ci`).
 ARG NODE_IMAGE
 
@@ -31,7 +31,7 @@ RUN set -eu; . /etc/os-release; \
     rm -rf /var/lib/apt/lists/*
 RUN git clone --depth 1 --branch "v${TAIL_VERSION}" https://github.com/rtf6x/tail-browser-mcp.git /tail \
     && test "$(git -C /tail rev-parse HEAD)" = "$TAIL_COMMIT"
-COPY prepare-tail.py /tmp/prepare-tail.py
+COPY prepare-tail.py browser-actions.ts /tmp/
 COPY client-entry.mjs /tail/mcp-server/client-entry.mjs
 COPY licenses.mjs /tmp/licenses.mjs
 RUN set -eu; \

@@ -8,8 +8,9 @@ const root = process.env.TAIL_TEST_ROOT || '/opt/malrunar/tail-browser-mcp';
 const browserId = process.env.TAIL_BROWSER_ID || 'browser';
 const { connection } = await import(pathToFileURL(`${root}/client.mjs`));
 let server, ws;
+const actions = [];
 const tabs = [
-  { id: 7, url: 'https://example.com/?a=,b', title: 'A, B\nC', active: true, status: 'complete' },
+  { id: 7, windowId: 3, index: 0, lastAccessed: 1700000000000, url: 'https://example.com/?a=,b', title: 'A, B\nC', active: true, status: 'complete' },
   { id: 8, url: 'https://denied.example/', title: 'Denied', active: false, status: 'complete' },
   { id: 10, url: 'https://example.com/background', title: 'Sleeping', active: false, status: 'complete', discarded: true },
 ];
@@ -49,6 +50,13 @@ before(async () => {
       tab.url = request.url;
       tab.discarded = false;
       ws.send(JSON.stringify({ payload: { correlationId, resource: 'opened-tab-id', tabId: tab.id } }));
+    } else if (request.cmd === 'browser-action') {
+      actions.push({ action: request.action, params: request.params });
+      if (request.action === 'windows') {
+        ws.send(JSON.stringify({ payload: { correlationId, resource: 'browser-action-result', result: [{ id: 3, focused: true, lastFocused: true }] } }));
+      } else {
+        ws.send(JSON.stringify({ correlationId, errorMessage: `Unknown browser action: ${request.action}` }));
+      }
     } else if (request.cmd === 'evaluate-script') {
       if (request.tabId === 8) {
         ws.send(JSON.stringify({ correlationId, errorMessage: 'Domain in tab URL is in the deny list' }));
@@ -107,4 +115,21 @@ test('reading a sleeping background tab loads it without activating it', async (
   assert.equal(tabs[2].discarded, false);
   assert.equal(tabs[2].active, false);
   assert.equal(tabs[0].active, true);
+});
+
+test('tab metadata carries the browser window id and recency', async () => {
+  await connection(async send => {
+    const { contexts } = await send('browsingContext.getTree');
+    assert.equal(contexts[0].windowId, 3);
+    assert.equal(contexts[0].index, 0);
+    assert.equal(contexts[0].lastAccessed, 1700000000000);
+  });
+});
+
+test('browser-action reaches the extension through the server and returns its JSON', async () => {
+  await connection(async send => {
+    assert.deepEqual(await send('extension.action', { action: 'windows' }), [{ id: 3, focused: true, lastFocused: true }]);
+    await assert.rejects(send('extension.action', { action: 'no-such-action', params: { tabId: 7 } }), /Unknown browser action: no-such-action/);
+  });
+  assert.deepEqual(actions, [{ action: 'windows', params: {} }, { action: 'no-such-action', params: { tabId: 7 } }]);
 });
