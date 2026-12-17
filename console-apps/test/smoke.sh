@@ -41,7 +41,7 @@ test -z "$(docker image inspect --format '{{range .Config.Entrypoint}}{{.}}{{end
 echo '== consumer: the bare Ubuntu image with python3 and aiohttp, plus the component'
 docker build --progress=plain --tag "$consumer" \
     --build-arg "CONSOLE_APPS_IMAGE=$image" --build-arg "UBUNTU_IMAGE=$ubuntu_image" --build-arg "APT_SNAPSHOT=$apt_snapshot" \
-    "$here/consumer" > "$work/build.log" 2>&1 || { tail -n 40 "$work/build.log" >&2; fail 'the test consumer image does not build'; }
+    "$here/consumer" > "$work/build.log" 2>&1 || { grep -E 'Err|W: |E: |Ign|Get:|Hit:|snapshot|ca-cert' "$work/build.log" | head -n 60 >&2; tail -n 20 "$work/build.log" >&2; fail 'the test consumer image does not build'; }
 run() { timeout -k 10 300 docker run --rm --entrypoint '' "$@"; }
 
 echo '== the host is not in the image: the host modules cannot be imported without the stand-ins'
