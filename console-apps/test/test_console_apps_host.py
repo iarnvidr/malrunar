@@ -35,8 +35,14 @@ class SettingTests(unittest.TestCase):
 
     def test_two_prefixes_are_not_guessed_between(self):
         env = {"ZZHOST_RTEAMS": "1", "ZZOTHER_FLECTAR": "1"}
-        self.assertEqual(host.legacy_prefix(env), "")
+        import contextlib
+        import io
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(host.legacy_prefix(env), "")
         self.assertIsNone(host.setting("RTEAMS", environ=env))
+        self.assertIn("MALRUNAR_CONSOLE_APPS_ENV_PREFIX", err.getvalue())     # it says so, it does not stay silent
+        self.assertIn("ZZHOST_, ZZOTHER_", err.getvalue())
 
     def test_the_prefix_can_be_given_and_can_be_empty(self):
         env = {"MALRUNAR_CONSOLE_APPS_ENV_PREFIX": "ZZ_", "ZZ_FLECTAR": "1", "ZZHOST_RTEAMS": "1"}
@@ -79,8 +85,24 @@ class HostNameTests(unittest.TestCase):
         app = web.Application()
         flectar.register(app, "/nonexistent", 1)
         self.assertEqual((flectar_jmap.ACCOUNT, flectar_jmap.ACCOUNT_SCHEME, flectar_jmap.MAIL_CSRF, flectar_jmap.TEXT_CLASS, flectar_caldav.CALENDAR_CSRF),
-                         ("zz-console", "zz-consoleaccount://", "zz-console-mail", "zz-console-text", "zz-console-teams"))
-        self.assertEqual(flectar_jmap.mailbox_path(flectar_jmap.mailbox_id(flectar_jmap.ACCOUNT_SCHEME + "k")), "zz-consoleaccount://k")
+                         ("zz", "zzaccount://", "zz-console-mail", "zz-text", "zz-console-teams"))
+        self.assertEqual(flectar_jmap.mailbox_path(flectar_jmap.mailbox_id(flectar_jmap.ACCOUNT_SCHEME + "k")), "zzaccount://k")
+
+    def test_a_plain_text_document_of_the_host_gets_no_html_body(self):
+        import flectar_jmap
+        self.addCleanup(flectar_jmap.set_host, flectar_jmap.ACCOUNT, flectar_jmap.MAIL_CSRF, "zz-console-teams")
+        flectar_jmap.set_host(host.host_stem(), host.mail_csrf(), host.calendar_csrf())
+        base = {"from": [{"name": "ZZ", "email": "zz@example.org"}], "to": [], "date": "", "messageId": "m1", "text": "hello", "subject": "ZZ"}
+        plain = dict(base, document='<meta charset="utf-8"><style>x</style><pre class="zz-text">hello</pre>')
+        rich = dict(base, document='<meta charset="utf-8"><style>x</style><p>hello</p>')
+        with patch.object(flectar_jmap, "detail", return_value=plain):
+            self.assertFalse(any(part.get_content_type() == "text/html" for part in __import__("email").message_from_bytes(flectar_jmap.synth_message("e1")).walk()))
+        with patch.object(flectar_jmap, "detail", return_value=rich):
+            self.assertTrue(any(part.get_content_type() == "text/html" for part in __import__("email").message_from_bytes(flectar_jmap.synth_message("e1")).walk()))
+
+    def test_the_stem_can_be_set(self):
+        with patch.dict(os.environ, {"MALRUNAR_CONSOLE_APPS_ACCOUNT_STEM": "abc"}):
+            self.assertEqual(host.host_stem(), "abc")
 
 
 class OriginTests(unittest.TestCase):
@@ -193,7 +215,9 @@ class ManifestTests(unittest.TestCase):
         for entry in manifest["files"]:
             self.assertEqual(hashlib.sha256((support.CODE / entry["name"]).read_bytes()).hexdigest(), entry["sha256"], entry["name"])
             self.assertEqual(entry["hostInterface"], host.INTERFACE_VERSION)
-        self.assertEqual(manifest["version"], re.search(r"^VERSION=(\S+)$", (support.CODE / "pins.env").read_text(), re.M).group(1))
+        pins = support.HERE.parent / "pins.env"     # not in the image: the check runs in a checkout only
+        if pins.is_file():
+            self.assertEqual(manifest["version"], re.search(r"^VERSION=(\S+)$", pins.read_text(), re.M).group(1))
 
     def test_the_readme_names_the_interface_version(self):
         self.assertIn("Host interface version: %d" % host.INTERFACE_VERSION, (support.CODE / "README.md").read_text())

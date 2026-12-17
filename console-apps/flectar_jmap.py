@@ -1459,9 +1459,10 @@ def _load(path, default):
 
 
 def set_host(tag, mail_csrf, calendar_csrf):
-    """What the host calls itself: tag (JMAP account id and the prefix of the synthetic
-    shared-account mailboxes, so ids a client or the mirror saved earlier stay valid),
-    and the X-Requested-With values its mail and calendar routes want."""
+    """What the host calls itself: tag (the host's stem: JMAP account id, "<tag>account://" for the
+    synthetic shared-account mailboxes and "<tag>-text" for its plain-text wrapper class, so ids a
+    client or the mirror saved earlier stay valid), and the X-Requested-With values its mail and
+    calendar routes want."""
     global ACCOUNT, ACCOUNT_SCHEME, MAIL_CSRF, TEXT_CLASS
     ACCOUNT = tag
     ACCOUNT_SCHEME = tag + "account://"

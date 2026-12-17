@@ -53,10 +53,12 @@ that offers more (see "Optional") is used when the offer is there.
 | `mail` | `ALL_TIME_DAYS` | `int`, optional | the `daysBack` that means "everything" (36500 when absent) |
 | `teams` | `CSRF_VALUE` | `str` `"<tag>-teams"` | the `X-Requested-With` value the `/api/calendar/*` routes want |
 
-`<tag>` is derived from these constants; the JMAP account id, the prefix of the synthetic shared-account mailbox ids,
-the class name of the plain-text wrapper in message documents (`<tag>-text`) and the values of the component's own
-`X-Requested-With` headers (`<tag>-flectar`, `<tag>-rteams`) are built from it, so a client or a saved mirror made earlier
-by the host's own copy of the code stays valid.
+`<tag>` is derived from these constants (`mail.CSRF_VALUE` without its last word, else `pwa`'s or `teams`'). The values of
+the component's own `X-Requested-With` headers (`<tag>-flectar`, `<tag>-rteams`) are `<tag>` plus the module name. The
+host's *stem*, the first word of `<tag>`, is what the released host code named three things after, and what the component
+names them after too, so that a client's or a saved mirror's ids made by the host's own copy stay valid: the JMAP account id
+(`<stem>`), the synthetic shared-account mailboxes (`<stem>account://...`) and the class of the plain-text wrapper that the
+host's mail routes put in message documents (`<pre class="<stem>-text">`). The setting `ACCOUNT_STEM` overrides the stem.
 
 Optional, used when present: `mail.folders_data(client)` and `mail.list_messages(client, folder, offset, limit, unread,
 flagged)` (coroutines; the host's own, used directly instead of the component's version); for the call guard the modules
@@ -109,7 +111,7 @@ authentication middleware that wants a user: the backend must send the owner's `
 Every setting is `MALRUNAR_CONSOLE_APPS_<NAME>`. A host that already configures the modules through variables of its own
 (a fixed prefix in front of the same `<NAME>`) keeps working: give the prefix in `MALRUNAR_CONSOLE_APPS_ENV_PREFIX`
 (the empty string turns it off), or leave it unset and the prefix is found when exactly one prefix stands in front of
-a known name among the environment variables. Both are read; `MALRUNAR_CONSOLE_APPS_<NAME>` wins.
+a known name among the environment variables (with several prefixes none is used and one line on stderr says so: set the variable explicitly). Both are read; `MALRUNAR_CONSOLE_APPS_<NAME>` wins.
 
 | `<NAME>` | Default | Meaning |
 |---|---|---|
@@ -121,6 +123,7 @@ a known name among the environment variables. Both are read; `MALRUNAR_CONSOLE_A
 | `RTEAMS_BACKEND_URL` | `http://127.0.0.1:18395` | the backend, on loopback |
 | `RTEAMS_BACKEND_TOKEN` | none | sent as `X-Bridge-Token`; popped from the environment when `rteams` is imported; without it every bridge route answers 503 |
 | `RTEAMS_SNAPSHOT_DIR` | `<state>/rteams-backend/data/snapshot` | where the backend keeps `meta.json` and `home.sqlite3.br` |
+| `ACCOUNT_STEM` | first word of the host tag | see the host interface above |
 | `PWA_ORIGIN` | none | the canonical origin when the host's pwa service holds none; with none anywhere, the scheme and host the request arrived on (`X-Forwarded-Proto` honoured) |
 
 There is no default origin. `<state>` is the console's state directory as given to `register()`; with the state mounted at

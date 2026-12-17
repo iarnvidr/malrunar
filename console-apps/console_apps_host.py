@@ -48,7 +48,19 @@ def legacy_prefix(environ=None):
                 prefix = key[:-len(name)]
                 if _PREFIX_SHAPE.fullmatch(prefix):
                     found.add(prefix)
+    if len(found) > 1:
+        _warn_once("several variable prefixes stand in front of known setting names (%s); none is used. Set %s to the host's prefix"
+                   % (", ".join(sorted(found)), PREFIX_VARIABLE))
     return found.pop() if len(found) == 1 else ""
+
+
+_WARNED = set()
+
+
+def _warn_once(text):
+    if text not in _WARNED:
+        _WARNED.add(text)
+        print("console-apps:", text, file=sys.stderr, flush=True)
 
 
 def setting(name, default=None, environ=None):
@@ -99,6 +111,13 @@ def host_tag():
         if value and "-" in value:
             return value.rpartition("-")[0]
     return "console"
+
+
+def host_stem():
+    """The first word of the host's tag ("<stem>-...-mail"): what the host's own code names its JMAP account, its
+    shared-account mailboxes ("<stem>account://") and its plain-text wrapper class ("<stem>-text") after. The
+    ACCOUNT_STEM setting overrides it."""
+    return setting("ACCOUNT_STEM") or host_tag().partition("-")[0]
 
 
 def mail_csrf():

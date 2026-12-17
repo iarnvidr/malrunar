@@ -385,7 +385,7 @@ def register(app, state_dir, port):
         "headers": {"Remote-User": users.DEFAULT_USER},
     }
     app.middlewares.append(flectar_guard)
-    flectar_jmap.set_host(host.host_tag(), host.mail_csrf(), host.calendar_csrf())
+    flectar_jmap.set_host(host.host_stem(), host.mail_csrf(), host.calendar_csrf())
     # One notion of "read-only" for mail and calendar: the Microsoft sign-in lapsed, or the mail server is down.
     flectar_jmap.READONLY_PROBES[:] = [_mail_probe, _calendar_probe]
     flectar_caldav.READONLY[:] = [flectar_jmap.read_only]
