@@ -250,6 +250,13 @@ Build-time only: the Rust toolchain (MIT or Apache-2.0), wasm-bindgen's command 
 clang, mold, CMake and the development headers from the Ubuntu snapshot. At run time the component uses the
 Firefox of `desktop-base` (unmodified).
 
+## console-apps
+
+`console-apps` is Apache-2.0 and contains Python modules of its own only. It carries no third-party code: the host
+console it is mounted into provides Python and `aiohttp` (Apache-2.0; with `yarl`, Apache-2.0). Build-time only: the
+unit tests run in a throwaway image of the pinned Ubuntu release with `python3` and `python3-aiohttp` from the apt
+snapshot; that image is never published.
+
 ## apps/desktop-wrapper (not part of any image)
 
 The macOS app is Apache-2.0 (the recipe and its own code). It is built with Tauri v2 and its crates
