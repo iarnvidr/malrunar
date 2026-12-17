@@ -39,9 +39,9 @@ test -z "$(docker image inspect --format '{{range .Config.Entrypoint}}{{.}}{{end
     || fail 'component image sets an entrypoint'
 
 echo '== consumer: the bare Ubuntu image with python3 and aiohttp, plus the component'
-docker build --quiet --tag "$consumer" \
+docker build --progress=plain --tag "$consumer" \
     --build-arg "CONSOLE_APPS_IMAGE=$image" --build-arg "UBUNTU_IMAGE=$ubuntu_image" --build-arg "APT_SNAPSHOT=$apt_snapshot" \
-    "$here/consumer" >/dev/null
+    "$here/consumer" > "$work/build.log" 2>&1 || { tail -n 40 "$work/build.log" >&2; fail 'the test consumer image does not build'; }
 run() { timeout -k 10 300 docker run --rm --entrypoint '' "$@"; }
 
 echo '== the host is not in the image: the host modules cannot be imported without the stand-ins'
