@@ -5,7 +5,8 @@
 # without desktop-base `start` and `sign-in` fail with status 78 and a message that names it. It checks the
 # files and licences, that the backend binary finds all its shared libraries, that every setting that has no
 # default is reported by name, that a start without a signed-in profile fails cleanly, and that the backend
-# attached to a DevTools endpoint without a Teams tab answers /bridge/health behind the shared secret.
+# attached to a DevTools endpoint without a Teams tab answers /bridge/health behind the shared secret, has
+# no snapshot, and reports no calls. It also checks the call and mirror settings of `start`.
 # It never signs in to anything and never starts a real Teams session.
 #
 # Needs an image of desktop-base: $DESKTOP_BASE_REF, else the local tag scripts/build.sh created.
@@ -129,6 +130,9 @@ status=0; run "$full" $prefix/bin/web-backend --help > "$work/help.txt" 2>&1 || 
 [ "$status" = 2 ] || fail "web-backend --help should exit 2, it exited $status: $(head -c 300 "$work/help.txt")"
 grep -q 'usage: web-backend' "$work/help.txt" || fail 'web-backend --help prints no usage'
 grep -q 'WEB_BACKEND_TOKEN' "$work/help.txt" || fail 'the usage does not name the shared secret'
+for flag in --audio-input --audio-output --camera --call-guard-url --call-guard-optional --no-mirror --mirror-chats --mirror-history-days --no-mirror-history --no-calls; do
+    grep -q -- "$flag" "$work/help.txt" || fail "the usage does not mention $flag"
+done
 echo 'without the shared secret the backend refuses to start'
 status=0; run "$full" $prefix/bin/web-backend --attach-bidi 9333 > "$work/nosecret.txt" 2>&1 || status=$?
 [ "$status" = 2 ] || fail "web-backend without WEB_BACKEND_TOKEN should exit 2, it exited $status"
@@ -142,6 +146,18 @@ expect_status 78 'MALRUNAR_RUSTY_TEAMS_DATA_DIR' run -e DISPLAY=:99 "$full" $pre
 expect_status 78 'MALRUNAR_RUSTY_TEAMS_BROWSER' run -e MALRUNAR_RUSTY_TEAMS_TOKEN="$token" -e MALRUNAR_RUSTY_TEAMS_DATA_DIR=/tmp/rt -e MALRUNAR_RUSTY_TEAMS_BROWSER=/nonexistent/browser "$full" $prefix/bin/start
 expect_status 78 'MALRUNAR_RUSTY_TEAMS_CALLS' run -e MALRUNAR_RUSTY_TEAMS_TOKEN="$token" -e MALRUNAR_RUSTY_TEAMS_DATA_DIR=/tmp/rt -e MALRUNAR_RUSTY_TEAMS_CALLS=maybe "$full" $prefix/bin/start
 expect_status 78 'DISPLAY' run -e MALRUNAR_RUSTY_TEAMS_DATA_DIR=/tmp/rt "$full" $prefix/bin/sign-in
+base=(-e MALRUNAR_RUSTY_TEAMS_TOKEN="$token" -e MALRUNAR_RUSTY_TEAMS_DATA_DIR=/tmp/rt)
+expect_status 78 'MALRUNAR_RUSTY_TEAMS_RING' run "${base[@]}" -e MALRUNAR_RUSTY_TEAMS_RING=2 "$full" $prefix/bin/start
+expect_status 78 'MALRUNAR_RUSTY_TEAMS_MIRROR' run "${base[@]}" -e MALRUNAR_RUSTY_TEAMS_MIRROR=maybe "$full" $prefix/bin/start
+expect_status 78 'MALRUNAR_RUSTY_TEAMS_MIRROR_HISTORY' run "${base[@]}" -e MALRUNAR_RUSTY_TEAMS_MIRROR_HISTORY=never "$full" $prefix/bin/start
+expect_status 78 'MALRUNAR_RUSTY_TEAMS_MIRROR_CHATS' run "${base[@]}" -e MALRUNAR_RUSTY_TEAMS_MIRROR_CHATS=0 "$full" $prefix/bin/start
+expect_status 78 'MALRUNAR_RUSTY_TEAMS_MIRROR_CHATS' run "${base[@]}" -e MALRUNAR_RUSTY_TEAMS_MIRROR_CHATS=201 "$full" $prefix/bin/start
+expect_status 78 'MALRUNAR_RUSTY_TEAMS_MIRROR_CHATS' run "${base[@]}" -e MALRUNAR_RUSTY_TEAMS_MIRROR_CHATS=many "$full" $prefix/bin/start
+expect_status 78 'MALRUNAR_RUSTY_TEAMS_MIRROR_HISTORY_DAYS' run "${base[@]}" -e MALRUNAR_RUSTY_TEAMS_MIRROR_HISTORY_DAYS=soon "$full" $prefix/bin/start
+expect_status 78 'MALRUNAR_RUSTY_TEAMS_MIRROR_HISTORY_DAYS' run "${base[@]}" -e MALRUNAR_RUSTY_TEAMS_MIRROR_HISTORY_DAYS=-5 "$full" $prefix/bin/start
+expect_status 78 'MALRUNAR_RUSTY_TEAMS_CALL_GUARD_OPTIONAL' run "${base[@]}" -e MALRUNAR_RUSTY_TEAMS_CALL_GUARD_OPTIONAL=yes "$full" $prefix/bin/start
+expect_status 78 'needs MALRUNAR_RUSTY_TEAMS_CALL_GUARD_URL' run "${base[@]}" -e MALRUNAR_RUSTY_TEAMS_CALL_GUARD_OPTIONAL=1 "$full" $prefix/bin/start
+expect_status 78 'MALRUNAR_RUSTY_TEAMS_CALL_GUARD_URL' run "${base[@]}" -e MALRUNAR_RUSTY_TEAMS_CALL_GUARD_URL=https://127.0.0.1:9/ "$full" $prefix/bin/start
 echo 'the backend serves loopback only'
 expect_status 2 'loopback' run -e MALRUNAR_RUSTY_TEAMS_TOKEN="$token" -e MALRUNAR_RUSTY_TEAMS_DATA_DIR=/tmp/rt -e MALRUNAR_RUSTY_TEAMS_LISTEN=0.0.0.0:7721 "$full" $prefix/bin/start
 echo 'MALRUNAR_RUSTY_TEAMS_ENABLED=0 starts nothing'
@@ -170,6 +186,28 @@ for who in user root; do
     grep -qE 'no browser profile|no usable browser' <<< "$out" || fail "the message of start ($who) does not say that there is no profile"
     grep -q 'owner of the data directory: tester' <<< "$out" || fail "the data directory is not owned by the desktop user ($who)"
 done
+
+echo '== the call and mirror settings reach the backend as its flags (a start without a profile gets as far as the backend, which parses them first)'
+# Without audio devices the calls are off by choice, with a message; the settings are then still accepted.
+status=0
+out="$(run "${base[@]}" -e MALRUNAR_RUSTY_TEAMS_MIRROR_CHATS=30 -e MALRUNAR_RUSTY_TEAMS_MIRROR_HISTORY_DAYS=90 "$full" $prefix/bin/start 2>&1)" || status=$?
+echo "$out" | head -n 4
+[ "$status" = 3 ] || fail "start without devices and without a profile should exit 3, it exited $status"
+grep -q 'starting without calls' <<< "$out" || fail 'without an audio device the start does not say that calls are off'
+# With devices, a camera, a guard, and the history switched off.
+status=0
+out="$(run "${base[@]}" -e MALRUNAR_RUSTY_TEAMS_AUDIO_INPUT=call_in -e MALRUNAR_RUSTY_TEAMS_AUDIO_OUTPUT=call_out -e MALRUNAR_RUSTY_TEAMS_CAMERA=off \
+    -e MALRUNAR_RUSTY_TEAMS_CALL_GUARD_URL=http://127.0.0.1:9/busy -e MALRUNAR_RUSTY_TEAMS_CALL_GUARD_OPTIONAL=1 \
+    -e MALRUNAR_RUSTY_TEAMS_MIRROR_HISTORY=0 "$full" $prefix/bin/start 2>&1)" || status=$?
+echo "$out" | head -n 4
+[ "$status" = 3 ] || fail "start with devices and without a profile should exit 3, it exited $status"
+! grep -q 'starting without calls' <<< "$out" || fail 'with audio devices the start still says that calls are off'
+# The mirror switched off, and an explicit CALLS=0 wins over the devices.
+status=0
+out="$(run "${base[@]}" -e MALRUNAR_RUSTY_TEAMS_MIRROR=0 -e MALRUNAR_RUSTY_TEAMS_CALLS=0 -e MALRUNAR_RUSTY_TEAMS_AUDIO_INPUT=call_in "$full" $prefix/bin/start 2>&1)" || status=$?
+[ "$status" = 3 ] || fail "start with the mirror off and without a profile should exit 3, it exited $status"
+# The backend itself refuses a guard that is not on loopback.
+expect_status 2 '' run "${base[@]}" -e MALRUNAR_RUSTY_TEAMS_AUDIO_INPUT=call_in -e MALRUNAR_RUSTY_TEAMS_CALL_GUARD_URL=http://10.0.0.5:9/busy "$full" $prefix/bin/start
 
 echo '== the backend attached to a browser without a Teams tab answers /bridge/health behind the secret'
 run -v "$here:$prefix/test:ro" "$full" $prefix/test/e2e/health.sh || fail 'health test'

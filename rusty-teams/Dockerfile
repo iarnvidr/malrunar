@@ -114,8 +114,10 @@ RUN --mount=type=cache,target=/cargo/registry \
     cargo --version; rustc --version; clang --version | head -n 1; \
     cargo fetch --locked
 
-# The browser bundle. Upstream's own script (crates/web-app/build.sh): `release-wasm` profile, wasm-bindgen, gzip
-# and brotli copies of the module. Its target directory is deleted at the end of the step: the native build below
+# The browser bundle. Upstream's own script (crates/web-app/build.sh): `release-wasm` profile, wasm-bindgen, the
+# page named by a hash of the module and its glue (`web_app.js?v=<hash>`, `web_app_bg.wasm?v=<hash>`), gzip
+# and brotli copies of the module. The step asserts that the hash in index.html is the one of the files shipped
+# and that both copies decompress to the shipped module. Its target directory is deleted at the end of the step: the native build below
 # is a separate step so that two release builds are never on the disk (or running) at once.
 FROM source AS web
 RUN --mount=type=cache,target=/cargo/registry \
@@ -131,7 +133,15 @@ RUN --mount=type=cache,target=/cargo/registry \
     for f in index.html web_app.js web_app_bg.wasm web_app_bg.wasm.br web_app_bg.wasm.gz NotoColorEmoji.ttf; do \
         test -s "/out/opt/malrunar/rusty-teams/web/$f"; \
     done; \
-    ls -lR /out/opt/malrunar/rusty-teams/web
+    web=/out/opt/malrunar/rusty-teams/web; \
+    if grep -q '__BUNDLE_V__' "$web/index.html"; then echo 'index.html still holds the version placeholder'; exit 1; fi; \
+    version="$(cat "$web/web_app_bg.wasm" "$web/web_app.js" | sha256sum | cut -c1-12)"; \
+    [ "$(grep -o "web_app.js?v=[0-9a-f]*" "$web/index.html" | sort -u)" = "web_app.js?v=$version" ]; \
+    [ "$(grep -o "web_app_bg.wasm?v=[0-9a-f]*" "$web/index.html" | sort -u)" = "web_app_bg.wasm?v=$version" ]; \
+    brotli -d -c "$web/web_app_bg.wasm.br" | cmp - "$web/web_app_bg.wasm"; \
+    gzip -d -c "$web/web_app_bg.wasm.gz" | cmp - "$web/web_app_bg.wasm"; \
+    echo "bundle version $version"; \
+    ls -lR "$web"
 
 # The native backend (headless, with the call engine), linked with the system's shared libraries.
 FROM web AS backend

@@ -163,6 +163,69 @@ index 68c557ff2d6cf94ead3dfcfae9b26ae25eb2eba8..d027f51f663dbc33d553c226bcfe5156
  [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
  rodio = { version = "0.22", default-features = false, features = ["playback", "mp3"] }
  
+diff --git a/crates/app-base/locales/de.yml b/crates/app-base/locales/de.yml
+index 68d0fca5b71c08af895579a2ebc081a17ebe9446..9c3ea6b55d8162a47a2ebd0185b1c60c411fceb9 100644
+--- a/crates/app-base/locales/de.yml
++++ b/crates/app-base/locales/de.yml
+@@ -1248,6 +1248,8 @@ auth:
+     personal_account_unsupported: Persönliche Microsoft-Konten werden noch nicht unterstützt. Melde dich mit einem Arbeits- oder Schulkonto an. Die App prüft etwa einmal pro Minute erneut.
+     live_unavailable: Live-Updates nicht verfügbar
+     last_synced: "Zuletzt synchronisiert %{time}"
++    read_only: "Keine Verbindung zu Teams. Es wird die gespeicherte Kopie angezeigt; Senden und Anrufe sind aus."
++    read_only_from: "Keine Verbindung zu Teams. Es wird die gespeicherte Kopie von %{time} angezeigt; Senden und Anrufe sind aus."
+     sign_in_page: "Anmeldeseite: %{host}"
+   email_prompt:
+     title: Bei Teams anmelden
+@@ -2206,6 +2208,7 @@ state:
+     today_time: "Heute %{time}"
+   outbox:
+     unreadable: "Die gespeicherte Nachricht konnte nicht gelesen werden"
++    stale_offline: "Die Nachricht entstand offline und wird nicht von selbst gesendet. Erneut versuchen, um sie zu senden."
+   org:
+     not_saved: "%{file} nicht gespeichert"
+   share:
+diff --git a/crates/app-base/locales/en.yml b/crates/app-base/locales/en.yml
+index b655f2efb4ef89fb8e90296d21ee196ea1d5f001..a8009473666d2b8ad27e2808812e26c1c5ca9172 100644
+--- a/crates/app-base/locales/en.yml
++++ b/crates/app-base/locales/en.yml
+@@ -1248,6 +1248,8 @@ auth:
+     personal_account_unsupported: Personal Microsoft accounts are not supported yet. Sign in with a work or school account. The app checks again once a minute.
+     live_unavailable: Live updates unavailable
+     last_synced: "Last synced %{time}"
++    read_only: "Not connected to Teams. Showing the saved copy; sending and calls are off."
++    read_only_from: "Not connected to Teams. Showing the saved copy from %{time}; sending and calls are off."
+     sign_in_page: "Sign-in page: %{host}"
+   email_prompt:
+     title: Sign in to Teams
+@@ -2206,6 +2208,7 @@ state:
+     today_time: "Today %{time}"
+   outbox:
+     unreadable: "The saved message could not be read"
++    stale_offline: "It was written while offline and is not sent on its own. Retry to send it."
+   org:
+     not_saved: "%{file} not saved"
+   share:
+diff --git a/crates/app-base/locales/fr.yml b/crates/app-base/locales/fr.yml
+index 4249c501666dd1c1ddd9bb6329f44ebbbe1cfec3..45d785506cde2a103e68d9bacb10ceeda96c761d 100644
+--- a/crates/app-base/locales/fr.yml
++++ b/crates/app-base/locales/fr.yml
+@@ -1248,6 +1248,8 @@ auth:
+     personal_account_unsupported: "Les comptes Microsoft personnels ne sont pas encore pris en charge. Connectez-vous avec un compte professionnel ou scolaire. L'application vérifie à nouveau une fois par minute."
+     live_unavailable: Mises à jour en direct indisponibles
+     last_synced: "Dernière synchronisation %{time}"
++    read_only: "Pas de connexion à Teams. La copie enregistrée est affichée ; l'envoi et les appels sont désactivés."
++    read_only_from: "Pas de connexion à Teams. La copie enregistrée de %{time} est affichée ; l'envoi et les appels sont désactivés."
+     sign_in_page: "Page de connexion : %{host}"
+   email_prompt:
+     title: Se connecter à Teams
+@@ -2206,6 +2208,7 @@ state:
+     today_time: "Aujourd'hui %{time}"
+   outbox:
+     unreadable: "Le message enregistré n'a pas pu être lu"
++    stale_offline: "Ce message a été écrit hors ligne et n'est pas envoyé automatiquement. Réessayez pour l'envoyer."
+   org:
+     not_saved: "%{file} non enregistré"
+   share:
 diff --git a/crates/app-base/src/app_quit.rs b/crates/app-base/src/app_quit.rs
 index 007b2abf9f1822098ce229c142ec3c905f7dd3cd..2b29bf08389b9c477001da586674d87e05e5b87c 100644
 --- a/crates/app-base/src/app_quit.rs
@@ -226,6 +289,20 @@ index 7d512ea79287ccf7af429aa09b4104a2d6696991..7e61ed9d2a4960d0f731397184c61cdf
  
  use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
  use store::MessageRecord;
+diff --git a/crates/app-base/src/diagnostics.rs b/crates/app-base/src/diagnostics.rs
+index 2b088353a77ad3a9168ef79c4951bbe9b1c4eb42..e3c2d59189a22dcd532500dba01c2b6ea7dd7d91 100644
+--- a/crates/app-base/src/diagnostics.rs
++++ b/crates/app-base/src/diagnostics.rs
+@@ -87,6 +87,9 @@ pub fn record_if_slow(label: &str, elapsed: std::time::Duration) {
+ pub fn record(message: impl AsRef<str>) {
+     let message = message.as_ref();
+     eprintln!("{message}");
++    // A page has no stderr and no log file: its console is the only place these lines can go.
++    #[cfg(target_arch = "wasm32")]
++    log::info!("[diag] {message}");
+     let Some(path) = PATH.get() else {
+         return;
+     };
 diff --git a/crates/app-base/src/frame_log.rs b/crates/app-base/src/frame_log.rs
 index a4250638414e64865d7a813929d219c462836803..a943969fb1a3cd89b8b87e8a340f4933c2f936de 100644
 --- a/crates/app-base/src/frame_log.rs
@@ -1702,7 +1779,7 @@ index 94dcfd9f51c111ab528479a223bcd1c48dd929b3..cc3659708df93c9531c9025049c63669
          let engine = engine.clone();
          lookups.spawn(async move {
 diff --git a/crates/app-state/src/backend.rs b/crates/app-state/src/backend.rs
-index b8c3f554a5efa616a20bf285c5983e5cdd34d7a1..af41d57933a48bce4bcc0b16fe8e1642d3824b93 100644
+index b8c3f554a5efa616a20bf285c5983e5cdd34d7a1..d43788e4ac8e87a688c48c4e48bc745b9019d4b0 100644
 --- a/crates/app-state/src/backend.rs
 +++ b/crates/app-state/src/backend.rs
 @@ -15,7 +15,7 @@ use store::Store;
@@ -1795,7 +1872,30 @@ index b8c3f554a5efa616a20bf285c5983e5cdd34d7a1..af41d57933a48bce4bcc0b16fe8e1642
              }
          }
      }
-@@ -827,9 +827,9 @@ async fn refresh_loop(
+@@ -753,12 +753,22 @@ async fn org_list(home: Session, watches: OrgWatches, events: EventSender) {
+ 
+ async fn forward_core_events(engine: Arc<Engine>, events: EventSender) {
+     let mut receiver = engine.subscribe();
++    // The browser build is read-only until the connection is Online, which a sync reports only
++    // after the whole chat list (up to 200 chats, one thread request each, throttled by the chat
++    // service) is in: minutes on a first visit. The first page of chats already proves the
++    // session works, so it says so, once.
++    #[cfg(target_arch = "wasm32")]
++    let mut first_page_seen = false;
+     loop {
+         let event = match receiver.recv().await {
+             Ok(event) => event,
+             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => CoreEvent::SidebarChanged,
+             Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+         };
++        #[cfg(target_arch = "wasm32")]
++        if matches!(event, CoreEvent::SidebarChanged) && !std::mem::replace(&mut first_page_seen, true) {
++            let _ = events.send(BackendEvent::Connection(ConnectionState::Online));
++        }
+         if events.send(BackendEvent::Core(event)).is_err() {
+             return;
+         }
+@@ -827,9 +837,9 @@ async fn refresh_loop(
      network_back: Arc<Notify>,
      renewal: Arc<RenewalWait>,
  ) {
@@ -1807,7 +1907,7 @@ index b8c3f554a5efa616a20bf285c5983e5cdd34d7a1..af41d57933a48bce4bcc0b16fe8e1642
      let mut forwards_healing = false;
      let mut clock = SyncClock::default();
      let mut pending_resync: Option<Resync> = None;
-@@ -848,7 +848,7 @@ async fn refresh_loop(
+@@ -848,7 +858,7 @@ async fn refresh_loop(
                      let Some(mut resync) = nudge else {
                          return;
                      };
@@ -1816,7 +1916,23 @@ index b8c3f554a5efa616a20bf285c5983e5cdd34d7a1..af41d57933a48bce4bcc0b16fe8e1642
                      while let Ok(more) = nudges.try_recv() {
                          resync = resync.max(more);
                      }
-@@ -867,13 +867,13 @@ async fn refresh_loop(
+@@ -859,7 +869,14 @@ async fn refresh_loop(
+         let started = Instant::now();
+         // Before the read: a live connect from here on may come after the chat list snapshot.
+         first_read_started.store(true, Ordering::SeqCst);
+-        match engine.refresh_sidebar().await {
++        crate::diagnostics::record(format!("sync: sidebar refresh starts ({resync:?})"));
++        let outcome = engine.refresh_sidebar().await;
++        crate::diagnostics::record(format!(
++            "sync: sidebar refresh {} after {} ms",
++            if outcome.is_ok() { "done" } else { "failed" },
++            started.elapsed().as_millis()
++        ));
++        match outcome {
+             Ok(_) => {
+                 // Only a live start waiting out its backoff hears this; nothing is kept for later.
+                 if std::mem::take(&mut sync_failing) {
+@@ -867,13 +884,13 @@ async fn refresh_loop(
                  }
                  if !std::mem::replace(&mut forwards_healing, true) {
                      let engine = engine.clone();
@@ -1832,7 +1948,15 @@ index b8c3f554a5efa616a20bf285c5983e5cdd34d7a1..af41d57933a48bce4bcc0b16fe8e1642
                      line_engine
                          .fill_unknown_lines(LINE_FILL_PAUSE, || !line_events.is_closed())
                          .await
-@@ -909,7 +909,7 @@ async fn refresh_loop(
+@@ -900,6 +917,7 @@ async fn refresh_loop(
+                 }
+             }
+             Err(error) => {
++                crate::diagnostics::record(format!("sync: sidebar refresh error: {}", shorten(&error.to_string())));
+                 clock.record(resync, started, false, false);
+                 sync_failing = true;
+                 // The plain sign-in window shows the home org's Teams and closes again, so the guest org needs its own.
+@@ -909,7 +927,7 @@ async fn refresh_loop(
                  {
                      crate::diagnostics::record(format!("orgs: guest org refused: {error}"));
                      let _ = events.send(BackendEvent::GuestOrgRefused(tenant.clone()));
@@ -1841,7 +1965,7 @@ index b8c3f554a5efa616a20bf285c5983e5cdd34d7a1..af41d57933a48bce4bcc0b16fe8e1642
                      continue;
                  }
                  let state = core_error_state(&error, &renewal);
-@@ -920,7 +920,7 @@ async fn refresh_loop(
+@@ -920,7 +938,7 @@ async fn refresh_loop(
                      refuse_consumer_token(&refusal, &events).await;
                  }
                  tokio::select! {
@@ -1850,7 +1974,7 @@ index b8c3f554a5efa616a20bf285c5983e5cdd34d7a1..af41d57933a48bce4bcc0b16fe8e1642
                      nudge = nudges.recv() => {
                          let Some(mut resync) = nudge else {
                              return;
-@@ -970,7 +970,7 @@ async fn realtime_loop(
+@@ -970,7 +988,7 @@ async fn realtime_loop(
              Ok(mut realtime) => {
                  // A live connection needs a fresh chat token: the session works.
                  renewal.renewed();
@@ -1859,7 +1983,7 @@ index b8c3f554a5efa616a20bf285c5983e5cdd34d7a1..af41d57933a48bce4bcc0b16fe8e1642
                  let mut proven = false;
                  // Signed in again: sync now, so the app shows itself online without waiting.
                  if live_refused.swap(false, Ordering::SeqCst) {
-@@ -1006,14 +1006,14 @@ async fn realtime_loop(
+@@ -1006,14 +1024,14 @@ async fn realtime_loop(
                              if message.conversation_id.as_deref() == Some(chatsvc::ACTIVITY_FEED_ID)
                              {
                                  let activity_engine = engine.clone();
@@ -1877,7 +2001,7 @@ index b8c3f554a5efa616a20bf285c5983e5cdd34d7a1..af41d57933a48bce4bcc0b16fe8e1642
                                  engine.clone(),
                                  nudge.clone(),
                                  events.clone(),
-@@ -1044,7 +1044,7 @@ async fn realtime_loop(
+@@ -1044,7 +1062,7 @@ async fn realtime_loop(
                              }
                              let receipt_engine = engine.clone();
                              let receipt_status = status.clone();
@@ -1886,7 +2010,7 @@ index b8c3f554a5efa616a20bf285c5983e5cdd34d7a1..af41d57933a48bce4bcc0b16fe8e1642
                                  receipt_engine.handle_receipt_status(&receipt_status).await
                              });
                          }
-@@ -1052,13 +1052,13 @@ async fn realtime_loop(
+@@ -1052,13 +1070,13 @@ async fn realtime_loop(
                              engine.apply_presence(&updates);
                              if engine.concerns_me(&updates) {
                                  let engine = engine.clone();
@@ -1902,7 +2026,7 @@ index b8c3f554a5efa616a20bf285c5983e5cdd34d7a1..af41d57933a48bce4bcc0b16fe8e1642
                          }
                      }
                  }
-@@ -1212,8 +1212,8 @@ fn realtime_retry(failed_starts: u32) -> Duration {
+@@ -1212,8 +1230,8 @@ fn realtime_retry(failed_starts: u32) -> Duration {
  }
  
  async fn presence_resubscribe_loop(engine: Arc<Engine>) {
@@ -1913,7 +2037,7 @@ index b8c3f554a5efa616a20bf285c5983e5cdd34d7a1..af41d57933a48bce4bcc0b16fe8e1642
      interval.tick().await;
      loop {
          interval.tick().await;
-@@ -1345,14 +1345,14 @@ async fn calendar_loop(account: Account, session: Session, store: Arc<Store>, ev
+@@ -1345,14 +1363,14 @@ async fn calendar_loop(account: Account, session: Session, store: Arc<Store>, ev
      let calendar = Calendar::new(&session);
      let (nudge, mut nudges) = mpsc::unbounded_channel();
      let _ = events.send(BackendEvent::CalendarNudge(nudge));
@@ -1933,7 +2057,7 @@ index b8c3f554a5efa616a20bf285c5983e5cdd34d7a1..af41d57933a48bce4bcc0b16fe8e1642
              nudge = nudges.recv() => {
                  if nudge.is_none() {
                      return;
-@@ -1365,10 +1365,10 @@ async fn calendar_loop(account: Account, session: Session, store: Arc<Store>, ev
+@@ -1365,10 +1383,10 @@ async fn calendar_loop(account: Account, session: Session, store: Arc<Store>, ev
              }
          }
          deferred_fetch = None;
@@ -1946,7 +2070,7 @@ index b8c3f554a5efa616a20bf285c5983e5cdd34d7a1..af41d57933a48bce4bcc0b16fe8e1642
              let accounts = store::load_calendar_accounts(&calendar_store);
              if let Err(error) = store::finish_google_token_cleanup(&calendar_store) {
                  crate::diagnostics::record(format!(
-@@ -1450,12 +1450,12 @@ async fn calendar_loop(account: Account, session: Session, store: Arc<Store>, ev
+@@ -1450,12 +1468,12 @@ async fn calendar_loop(account: Account, session: Session, store: Arc<Store>, ev
  
  /// Requests per minute by endpoint family, every ten minutes, so a change in sync traffic shows.
  async fn request_count_loop() {
@@ -2024,7 +2148,7 @@ index 15842822cd1f38dd508553b237dfc43c563227f9..f289065e362d11dff118e9050943d8ec
  ) -> Result<String, String> {
      let code = wait_for_code(&pending, listener)
 diff --git a/crates/app-state/src/call/actions.rs b/crates/app-state/src/call/actions.rs
-index a6a931d5974ae6ba6dc5a1c1c41ee2341cee7b4e..d2c2b6924414ee156d31b1dae98258138de17dea 100644
+index a6a931d5974ae6ba6dc5a1c1c41ee2341cee7b4e..2056253b7a652e6edb24c692cef38d562d478bd8 100644
 --- a/crates/app-state/src/call/actions.rs
 +++ b/crates/app-state/src/call/actions.rs
 @@ -1,5 +1,6 @@
@@ -2035,7 +2159,41 @@ index a6a931d5974ae6ba6dc5a1c1c41ee2341cee7b4e..d2c2b6924414ee156d31b1dae9825813
  
  use app_base::ui_locale::{localize_notice, tr, tr_with};
  use calling::meeting::LiveMeeting;
-@@ -1820,7 +1821,8 @@ impl AppState {
+@@ -350,11 +351,24 @@ impl AppState {
+         }
+     }
+ 
++    /// Calls are off while the app is read-only (in the browser: not connected to Teams).
++    /// Says so and returns true; a demo has no network and is never refused.
++    pub(super) fn calls_refused_read_only(&mut self, cx: &mut Context<Self>) -> bool {
++        if self.mode.demo || !self.read_only() {
++            return false;
++        }
++        self.raise_notice(app_base::ui_locale::tr("calls.notice.read_only"), None, cx);
++        true
++    }
++
+     pub fn join_meeting_call(&mut self, conversation_id: &str, cx: &mut Context<Self>) {
+         if self.call.is_some() {
+             self.show_call(true, cx);
+             return;
+         }
++        if self.calls_refused_read_only(cx) {
++            return;
++        }
+         let Some(meeting) = self.running_meeting(conversation_id).cloned() else {
+             self.raise_notice(
+                 app_base::ui_locale::tr("calls.notice.meeting_unavailable"),
+@@ -411,7 +425,7 @@ impl AppState {
+         if self.mode.demo {
+             return Some(start_demo_call(demo));
+         }
+-        if self.mode.read_only {
++        if self.read_only() {
+             self.raise_notice(app_base::ui_locale::tr("calls.notice.read_only"), None, cx);
+             return None;
+         }
+@@ -1820,7 +1834,8 @@ impl AppState {
  #[cfg(test)]
  mod tests {
      use std::sync::Arc;
@@ -2058,6 +2216,30 @@ index cdb7ed39351553bfbe8cb4ded4fc5186f53fcdf4..386d1e912e9560596c18a60c0cf314ad
  
      use calling::{
          CallCommand, CallControl, CallState, CallUpdate, Callee, EndReason, HoldState, Replacement,
+diff --git a/crates/app-state/src/call/join.rs b/crates/app-state/src/call/join.rs
+index b7cd763c1db2ef465470345991e99551850108e5..c4713570747c2d03a23fb0882e2bdf438c25fba0 100644
+--- a/crates/app-state/src/call/join.rs
++++ b/crates/app-state/src/call/join.rs
+@@ -40,6 +40,9 @@ impl AppState {
+             self.show_call(true, cx);
+             return;
+         }
++        if self.calls_refused_read_only(cx) {
++            return;
++        }
+         let title = selection_for(&self.sidebar, &target.thread_id)
+             .map(|selection| selection_title(&self.sidebar, &selection))
+             .unwrap_or_else(|| app_base::ui_locale::tr("calls.model.meeting"));
+@@ -73,6 +76,9 @@ impl AppState {
+             self.show_call(true, cx);
+             return;
+         }
++        if self.calls_refused_read_only(cx) {
++            return;
++        }
+         let meeting_data = code.meeting_data();
+         if self.mode.demo {
+             let target = MeetingTarget {
 diff --git a/crates/app-state/src/call/launcher.rs b/crates/app-state/src/call/launcher.rs
 index 82394028e2c911c7f8b5aa9568adedbbc3dbb5c7..d77faa9e5d5b6e1ae271c9e77001fe62972c0c2c 100644
 --- a/crates/app-state/src/call/launcher.rs
@@ -2229,7 +2411,7 @@ index 945b54b8cccc707df6e0ad7f6aa72b4e779339e5..63fb5d44953c1592848f85b61362fce4
                          store::merge_caldav_metadata(&merge_store, &fetched_accounts)
                      })
 diff --git a/crates/app-state/src/connection_banner.rs b/crates/app-state/src/connection_banner.rs
-index 8d90d4bf6b96f548ca3ef2c9ef4ada52b5f5ebbb..04db0fc19d53ade256abbd60ab1d8cc763bff1ef 100644
+index 8d90d4bf6b96f548ca3ef2c9ef4ada52b5f5ebbb..000463449807addd9e23b4647f2bb75631e19440 100644
 --- a/crates/app-state/src/connection_banner.rs
 +++ b/crates/app-state/src/connection_banner.rs
 @@ -1,4 +1,5 @@
@@ -2239,7 +2421,147 @@ index 8d90d4bf6b96f548ca3ef2c9ef4ada52b5f5ebbb..04db0fc19d53ade256abbd60ab1d8cc7
  
  use chrono::{DateTime, Local, Utc};
  use gpui_kit::*;
-@@ -255,7 +256,8 @@ impl AppState {
+@@ -23,6 +24,14 @@ pub enum BannerKind {
+     SignIn,
+     UnsupportedAccount,
+     LiveUnavailable,
++    /// The browser build has no connection to Teams: the saved copy can be read, nothing is sent.
++    ReadOnly,
++}
++
++/// Whether the app is read-only: its mode says so, or (in the browser) it is not connected to
++/// Teams, so it shows the saved copy. Natively an offline app keeps queuing what is sent.
++pub fn read_only_for(mode_read_only: bool, connection: &ConnectionState, web: bool) -> bool {
++    mode_read_only || (web && *connection != ConnectionState::Online)
+ }
+ 
+ #[derive(Debug, Clone, PartialEq, Eq)]
+@@ -39,6 +48,33 @@ pub fn banner_kind(
+     connection: &ConnectionState,
+     live: LiveState,
+     browser_sign_in: &BrowserSignInState,
++) -> Option<BannerKind> {
++    banner_kind_for(
++        connection,
++        live,
++        browser_sign_in,
++        cfg!(target_arch = "wasm32"),
++    )
++}
++
++/// [`banner_kind`] for the browser build (`web`) or a native one. In the browser a lost or
++/// missing connection is "read-only": there is no window to sign in in, and the saved copy shows.
++pub fn banner_kind_for(
++    connection: &ConnectionState,
++    live: LiveState,
++    browser_sign_in: &BrowserSignInState,
++    web: bool,
++) -> Option<BannerKind> {
++    match native_banner_kind(connection, live, browser_sign_in) {
++        Some(BannerKind::Offline | BannerKind::SignIn) if web => Some(BannerKind::ReadOnly),
++        kind => kind,
++    }
++}
++
++fn native_banner_kind(
++    connection: &ConnectionState,
++    live: LiveState,
++    browser_sign_in: &BrowserSignInState,
+ ) -> Option<BannerKind> {
+     // A refused personal account must not keep the Sign-in banner (and its re-prompt)
+     // while the managed browser is still AwaitingSignIn / Opening.
+@@ -95,6 +131,19 @@ pub fn banner_text(kind: BannerKind, last_sync: Option<DateTime<Utc>>) -> Banner
+             }),
+             ..text("auth.banner.offline")
+         },
++        BannerKind::ReadOnly => match last_sync {
++            Some(time) => BannerText {
++                text: app_base::ui_locale::tr("auth.banner.read_only_from").replace(
++                    "%{time}",
++                    &time
++                        .with_timezone(&Local)
++                        .format(app_base::format::clock_format())
++                        .to_string(),
++                ),
++                ..text("auth.banner.read_only")
++            },
++            None => text("auth.banner.read_only"),
++        },
+         BannerKind::SignIn | BannerKind::UnsupportedAccount => {
+             let key = match kind {
+                 BannerKind::SignIn => "auth.banner.sign_in",
+@@ -131,7 +180,7 @@ fn sign_in_page_detail(kind: BannerKind, host: Option<&str>) -> Option<String> {
+ fn leave_label(kind: BannerKind, orgs: &app_base::orgs::Orgs) -> Option<String> {
+     let stuck = matches!(
+         kind,
+-        BannerKind::SignIn | BannerKind::Connecting | BannerKind::Offline
++        BannerKind::SignIn | BannerKind::Connecting | BannerKind::Offline | BannerKind::ReadOnly
+     );
+     stuck.then(|| back_to_home(orgs)).flatten()
+ }
+@@ -186,11 +235,30 @@ impl BannerTiming {
+     }
+ }
+ 
++/// Browser build: when the snapshot the saved copy came from was taken (kept in the database),
++/// else what the server's last health answer said about its own copy.
++#[cfg(target_arch = "wasm32")]
++fn mirror_time(store: &store::Store) -> Option<DateTime<Utc>> {
++    let seeded = store
++        .meta(store::web_seed::SNAPSHOT_SYNCED_META)
++        .ok()
++        .flatten()
++        .and_then(|seconds| seconds.parse::<i64>().ok());
++    DateTime::from_timestamp(seeded.or_else(session::mirror_synced_at)?, 0)
++}
++
++#[cfg(not(target_arch = "wasm32"))]
++fn mirror_time(_store: &store::Store) -> Option<DateTime<Utc>> {
++    None
++}
++
+ fn show_after(kind: BannerKind) -> Duration {
+     match kind {
+         BannerKind::Connecting => CONNECTING_SHOW_AFTER,
+         // Show immediately while the managed browser window is the next step.
+         BannerKind::SignIn => Duration::ZERO,
++        // The page already looks read-only: say why at once.
++        BannerKind::ReadOnly => Duration::ZERO,
+         _ => SHOW_AFTER,
+     }
+ }
+@@ -231,6 +299,21 @@ impl AppState {
+         }
+     }
+ 
++    /// When the copy on screen was last in step with Teams: this session's last sync, else (in the
++    /// browser) when the server's snapshot was taken.
++    pub fn saved_copy_time(&self) -> Option<DateTime<Utc>> {
++        self.last_sync.or_else(|| mirror_time(&self.store))
++    }
++
++    /// Read-only mode: the app's mode says so, or (in the browser) it is not connected to Teams.
++    pub fn read_only(&self) -> bool {
++        read_only_for(
++            self.mode.read_only,
++            &self.connection,
++            cfg!(target_arch = "wasm32"),
++        )
++    }
++
+     /// The splash hides the banner, so a guest org stuck in its sign-in offers the way home there.
+     pub fn splash_way_home(&self) -> Option<String> {
+         back_to_home(&self.orgs)
+@@ -238,7 +321,7 @@ impl AppState {
+ 
+     pub fn connection_banner_text(&self) -> Option<BannerText> {
+         let kind = self.connection_banner.visible()?;
+-        let mut banner = banner_text(kind, self.last_sync);
++        let mut banner = banner_text(kind, self.saved_copy_time());
+         if let Some(detail) = sign_in_page_detail(kind, self.sign_in_host.as_deref()) {
+             banner.detail = Some(detail);
+         }
+@@ -255,13 +338,15 @@ impl AppState {
  
  #[cfg(test)]
  mod tests {
@@ -2249,6 +2571,83 @@ index 8d90d4bf6b96f548ca3ef2c9ef4ada52b5f5ebbb..04db0fc19d53ade256abbd60ab1d8cc7
  
      use chrono::Utc;
  
+     use super::{
+         BannerKind, BannerTiming, CONNECTING_SHOW_AFTER, MIN_VISIBLE, SHOW_AFTER, back_to_home,
+-        banner_kind, banner_text, leave_label, sign_in_page_detail,
++        banner_kind, banner_kind_for, banner_text, leave_label, read_only_for,
++        sign_in_page_detail,
+     };
+ 
+     use crate::backend::{ConnectionState, LiveState};
+@@ -359,6 +444,68 @@ mod tests {
+         assert_eq!(timing.visible(), Some(BannerKind::Reconnecting));
+     }
+ 
++    #[test]
++    fn the_browser_shows_a_missing_connection_as_read_only() {
++        let idle = crate::browser_sign_in::BrowserSignInState::Idle;
++        for connection in [
++            ConnectionState::LoginRequired,
++            ConnectionState::Failed("x".into()),
++            ConnectionState::NoBrowser,
++        ] {
++            assert_eq!(
++                banner_kind_for(&connection, LiveState::Off, &idle, true),
++                Some(BannerKind::ReadOnly),
++                "{connection:?}"
++            );
++        }
++        // Connecting is not yet a loss, a refused personal account is its own stop, and online
++        // with live updates is clear.
++        assert_eq!(
++            banner_kind_for(&ConnectionState::Connecting, LiveState::Off, &idle, true),
++            Some(BannerKind::Connecting)
++        );
++        assert_eq!(
++            banner_kind_for(&ConnectionState::UnsupportedAccount, LiveState::Off, &idle, true),
++            Some(BannerKind::UnsupportedAccount)
++        );
++        assert_eq!(
++            banner_kind_for(&ConnectionState::Online, LiveState::Live, &idle, true),
++            None
++        );
++        // Natively the same states keep their old banners.
++        assert_eq!(
++            banner_kind_for(&ConnectionState::LoginRequired, LiveState::Off, &idle, false),
++            Some(BannerKind::SignIn)
++        );
++        assert_eq!(
++            banner_kind_for(&ConnectionState::Failed("x".into()), LiveState::Off, &idle, false),
++            Some(BannerKind::Offline)
++        );
++    }
++
++    #[test]
++    fn the_read_only_banner_names_the_saved_copy() {
++        let plain = banner_text(BannerKind::ReadOnly, None);
++        assert!(plain.action.is_none());
++        let dated = banner_text(BannerKind::ReadOnly, Some(Utc::now()));
++        assert_ne!(dated.text, plain.text);
++        assert!(!dated.text.contains("%{time}"));
++    }
++
++    #[test]
++    fn read_only_follows_the_mode_and_in_the_browser_the_connection() {
++        let failed = ConnectionState::Failed("x".into());
++        assert!(!read_only_for(false, &ConnectionState::Online, true));
++        assert!(read_only_for(false, &failed, true));
++        assert!(read_only_for(false, &ConnectionState::Connecting, true));
++        assert!(read_only_for(false, &ConnectionState::LoginRequired, true));
++        // The mode wins whatever the connection is.
++        assert!(read_only_for(true, &ConnectionState::Online, true));
++        assert!(read_only_for(true, &ConnectionState::Online, false));
++        // A native app that lost its connection still queues what is sent.
++        assert!(!read_only_for(false, &failed, false));
++    }
++
+     #[test]
+     fn live_and_missed_messages_need_no_banner() {
+         let online = ConnectionState::Online;
 diff --git a/crates/app-state/src/data.rs b/crates/app-state/src/data.rs
 index 01fe2f59196b7c1c4097cb06e9f81ceb5bd70dcf..83103d260fdf47d5361c3041147d51cc81c04c2e 100644
 --- a/crates/app-state/src/data.rs
@@ -2620,10 +3019,18 @@ index 0cb281f965818af192115211c19ee3b293374d79..4aeba32bea67cccedf0b5ec11906a74f
      use super::*;
      use crate::notify::stack::{Fade, ReplyState, ToastTimer};
 diff --git a/crates/app-state/src/outbox.rs b/crates/app-state/src/outbox.rs
-index a5357fe61a8e0a8dc4a924961abc6aa73876bf75..d92a28485095073c85705570fc0ab0b4e2d262f3 100644
+index a5357fe61a8e0a8dc4a924961abc6aa73876bf75..0f6416810580111e3d9812d3c7f1bf9c9e791df3 100644
 --- a/crates/app-state/src/outbox.rs
 +++ b/crates/app-state/src/outbox.rs
-@@ -242,7 +242,7 @@ async fn resend(
+@@ -8,6 +8,7 @@ use gpui_kit::Context;
+ use serde_json::{Value, json};
+ use store::{MessageRecord, OutboxRecord, OutboxState, OutboxTarget, Store, plain_text};
+ use teams_core::{HostedImage, LinkPreview, QuoteInfo, quote_html};
++use tokio::sync::mpsc::UnboundedSender;
+ use uuid::Uuid;
+ 
+ use crate::app_state::{AppEvent, AppState};
+@@ -242,7 +243,7 @@ async fn resend(
              .checked_sub(1)
              .map(|index| RETRY_BACKOFF[index])
          {
@@ -2632,7 +3039,7 @@ index a5357fe61a8e0a8dc4a924961abc6aa73876bf75..d92a28485095073c85705570fc0ab0b4
          }
          match attempt(engine, record, outgoing).await {
              Ok(_) => return Ok(()),
-@@ -511,7 +511,7 @@ async fn personal_resend(
+@@ -511,7 +512,7 @@ async fn personal_resend(
              .checked_sub(1)
              .map(|index| RETRY_BACKOFF[index])
          {
@@ -2641,6 +3048,84 @@ index a5357fe61a8e0a8dc4a924961abc6aa73876bf75..d92a28485095073c85705570fc0ab0b4
          }
          match personal_attempt(
              session,
+@@ -557,6 +558,37 @@ fn resend_cutoff(now: DateTime<Utc>) -> DateTime<Utc> {
+     now.trunc_subsecs(3)
+ }
+ 
++/// How old a saved message may be to go out by itself when the app comes back online. Only the
++/// browser build has a limit: its saved copy can sit offline for days, and a message written
++/// then must not be sent unasked on a later visit.
++fn replay_limit() -> Option<chrono::Duration> {
++    cfg!(target_arch = "wasm32").then(|| chrono::Duration::minutes(10))
++}
++
++/// Splits `records` into those to resend and those too old to: written more than `limit` before
++/// `now`. No limit sends all.
++fn split_stale(
++    records: Vec<OutboxRecord>,
++    now: DateTime<Utc>,
++    limit: Option<chrono::Duration>,
++) -> (Vec<OutboxRecord>, Vec<OutboxRecord>) {
++    let Some(limit) = limit else {
++        return (records, Vec::new());
++    };
++    records
++        .into_iter()
++        .partition(|record| now.signed_duration_since(record.created_at) <= limit)
++}
++
++/// Leaves messages too old to resend visibly unsent: failed, so the chat offers a retry.
++fn leave_unsent(store: &Store, stale: &[OutboxRecord], finished: &UnboundedSender<String>) {
++    let reason = app_base::ui_locale::tr("state.outbox.stale_offline");
++    for record in stale {
++        store.mark_outbox_failed(&record.id, &reason).ok();
++        let _ = finished.send(record.conversation_id.clone());
++    }
++}
++
+ /// The rows saved before `cutoff`, by conversation in first-seen order.
+ fn saved_before(
+     records: Vec<OutboxRecord>,
+@@ -604,6 +636,8 @@ impl AppState {
+             let Ok(records) = store.sending_outbox() else {
+                 return;
+             };
++            let (records, stale) = split_stale(records, Utc::now(), replay_limit());
++            leave_unsent(&store, &stale, &finished);
+             for (conversation_id, records) in saved_before(records, cutoff) {
+                 let (engine, finished) = (engine.clone(), finished.clone());
+                 runtime::handle().spawn(async move {
+@@ -637,6 +671,8 @@ impl AppState {
+             let Ok(records) = store.sending_outbox() else {
+                 return;
+             };
++            let (records, stale) = split_stale(records, Utc::now(), replay_limit());
++            leave_unsent(&store, &stale, &finished);
+             for (conversation_id, records) in saved_before(records, cutoff) {
+                 let (session, store, display_name, finished) = (
+                     session.clone(),
+@@ -699,6 +735,21 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn a_message_older_than_the_limit_is_left_unsent() {
++        let now = sent_at(0) + chrono::Duration::hours(2);
++        let mut recent = sending("recent", "c", 0);
++        recent.created_at = now - chrono::Duration::minutes(3);
++        let old = sending("old", "c", 0);
++        let limit = Some(chrono::Duration::minutes(10));
++        let (resend, stale) = split_stale(vec![old.clone(), recent.clone()], now, limit);
++        assert_eq!(resend.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["recent"]);
++        assert_eq!(stale.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["old"]);
++        // No limit (native): everything is resent.
++        let (resend, stale) = split_stale(vec![old, recent], now, None);
++        assert_eq!((resend.len(), stale.len()), (2, 0));
++    }
++
+     fn sent_at(second: u32) -> DateTime<Utc> {
+         Utc.with_ymd_and_hms(2026, 10, 6, 9, 0, second).unwrap()
+     }
 diff --git a/crates/app-state/src/outlook_calendar_sync.rs b/crates/app-state/src/outlook_calendar_sync.rs
 index 9cb163fc8b96ea910500a3c9f62cc660ee45967a..4c206b2af07a83ebec1bf1a3588ad3337c2da509 100644
 --- a/crates/app-state/src/outlook_calendar_sync.rs
@@ -3730,7 +4215,7 @@ index 25525a18b29b19e29c27fd9974fecc543760522e..08193ae41c76a821a77b9be5f4835123
  }
  
 diff --git a/crates/app/src/notify/center.rs b/crates/app/src/notify/center.rs
-index 0ebdfdbe9580bfc38bf6a99d2c54d909c9fd8117..4dc8330d8b499c1009b019f111b7eea7839f32a4 100644
+index 0ebdfdbe9580bfc38bf6a99d2c54d909c9fd8117..2a135c650357cd0edb978305c7070e4172236cc4 100644
 --- a/crates/app/src/notify/center.rs
 +++ b/crates/app/src/notify/center.rs
 @@ -1,8 +1,9 @@
@@ -3744,6 +4229,19 @@ index 0ebdfdbe9580bfc38bf6a99d2c54d909c9fd8117..4dc8330d8b499c1009b019f111b7eea7
  
  #[cfg(target_os = "linux")]
  use chrono::Offset;
+@@ -2164,10 +2165,10 @@ impl NotificationCenter {
+         let is_channel = matches!(toast.kind, ChatKind::Channel { .. });
+         let source = self.toast_state(id);
+         let state = source.read(cx);
+-        let (mode, engine) = (state.mode, state.engine.clone());
++        let (mode, engine, read_only) = (state.mode, state.engine.clone(), state.read_only());
+         let outcome: Result<(), ()> = if mode.demo {
+             Ok(())
+-        } else if mode.read_only {
++        } else if read_only {
+             Err(())
+         } else if let Some(engine) = engine {
+             let receiver = runtime::spawn(async move {
 diff --git a/crates/app/src/notify/tick_report.rs b/crates/app/src/notify/tick_report.rs
 index 8c0a5ff9c240b7f96e076fe8ebc050dd3da6263d..11fc0f90c3a3184272fb1e8678bdb36cda4af1bc 100644
 --- a/crates/app/src/notify/tick_report.rs
@@ -3988,7 +4486,7 @@ index ef84e55a03d97858280a5d8fe701bcdb266c5e0a..98920eb2a9ecb4aa4b152121e6523df2
  use calling::{DeviceEntry, MicSettings, MicStatus, Reaction, ShareKind, ShareSource, VideoKey};
  use gpui_kit::assets::IconName;
 diff --git a/crates/app/src/views/composer.rs b/crates/app/src/views/composer.rs
-index 8d1e441195712bf8178867dbc420aefb878c0bfb..26996eaa204ac0b092ba949d3bb2856cea0da2bd 100644
+index 8d1e441195712bf8178867dbc420aefb878c0bfb..0aa8bc27e61f6cb20e70cc0cecccbc106b0c858b 100644
 --- a/crates/app/src/views/composer.rs
 +++ b/crates/app/src/views/composer.rs
 @@ -1,8 +1,9 @@
@@ -4011,6 +4509,37 @@ index 8d1e441195712bf8178867dbc420aefb878c0bfb..26996eaa204ac0b092ba949d3bb2856c
      Demo(Task<()>),
  }
  
+@@ -1289,6 +1290,10 @@ impl Composer {
+     }
+ 
+     fn can_send(&self, cx: &App) -> bool {
++        // Offline in the browser: the saved copy is read-only, so nothing is sent or edited.
++        if self.app.read(cx).read_only() {
++            return false;
++        }
+         let has_text = !self.current_draft(cx).is_blank();
+         if self.editing.is_some() {
+             return has_text;
+diff --git a/crates/app/src/views/composer/render.rs b/crates/app/src/views/composer/render.rs
+index e0b5c1690fa303023ecef914b5c0efb0dfbd2393..5c0d3d51cab154dd75cf7165d91c2ae0bca6fb66 100644
+--- a/crates/app/src/views/composer/render.rs
++++ b/crates/app/src/views/composer/render.rs
+@@ -315,6 +315,7 @@ impl Render for Composer {
+     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+         let focused = self.input.focus_handle(cx).contains_focused(window, cx);
+         let can_send = self.can_send(cx);
++        let read_only = self.app.read(cx).read_only();
+         let can_attach = self.editing.is_none();
+         let send = div()
+             .id("composer-send")
+@@ -568,6 +569,7 @@ impl Render for Composer {
+         v_flex()
+             .w_full()
+             .flex_none()
++            .when(read_only, |composer| composer.opacity(0.5))
+             .px(px(inset))
+             .pt(px(top))
+             .pb(px(bottom))
 diff --git a/crates/app/src/views/composer/upload.rs b/crates/app/src/views/composer/upload.rs
 index f8fff234c2033181899efb6bc9047b0dc70d9aab..ec88ec62867c25f94ccd5eb74800c357973557cf 100644
 --- a/crates/app/src/views/composer/upload.rs
@@ -4143,6 +4672,19 @@ index 0945dfcfc73f4163e1df186e1111e1bab3e99846..98f277e2a920cbd6ea8759be5d83d465
  
  use gpui_kit::component::input::{InputEvent, InputState};
  use gpui_kit::*;
+diff --git a/crates/app/src/views/forward_dialog.rs b/crates/app/src/views/forward_dialog.rs
+index 7baab55980be073b11fc025b39ee793981ab2d2a..61d4ce76606f914b559038b5d17723e6c40b7342 100644
+--- a/crates/app/src/views/forward_dialog.rs
++++ b/crates/app/src/views/forward_dialog.rs
+@@ -172,7 +172,7 @@ impl ForwardDialog {
+         };
+         let comment = self.comment.read(cx).value().trim().to_owned();
+         let state = self.app.read(cx);
+-        if state.mode.read_only {
++        if state.read_only() {
+             self.error = Some(tr("forward.read_only"));
+             cx.notify();
+             return;
 diff --git a/crates/app/src/views/image_memory.rs b/crates/app/src/views/image_memory.rs
 index 6ee3f88a7405a2ff99f85434e7649c6841eb1a15..1533f8468c636aa0c78e54cdd083f1e36fae2211 100644
 --- a/crates/app/src/views/image_memory.rs
@@ -4192,8 +4734,51 @@ index 8f227a7d3f0c959544e16532826e661c29ccc63f..2fc2db81c0e621aa1e9614bc025511a6
                  .await;
              this.update(cx, |view, cx| {
                  if let Some(camera) = view
+diff --git a/crates/app/src/views/shell.rs b/crates/app/src/views/shell.rs
+index 8cfa8b167578b83a866c8fed39b31f54417390bb..7c1aeca4c5bd924c28cade351093a2a7ffd47292 100644
+--- a/crates/app/src/views/shell.rs
++++ b/crates/app/src/views/shell.rs
+@@ -1391,6 +1391,7 @@ impl AppShell {
+                 demo: state.mode.demo,
+                 opening,
+                 sign_in_host: state.sign_in_host.as_deref(),
++                web: cfg!(target_arch = "wasm32"),
+             });
+             // Poll only when the progress bar is not already driving repaints
+             // (idle/stopped bar or reduced motion); otherwise the sweep animation
+diff --git a/crates/app/src/views/sidebar.rs b/crates/app/src/views/sidebar.rs
+index 8959913ee491fc7bdee9db75eb446f9d36180eb5..ee5d9772a26016cc5086768d1f08ce97e03eadf7 100644
+--- a/crates/app/src/views/sidebar.rs
++++ b/crates/app/src/views/sidebar.rs
+@@ -746,7 +746,7 @@ impl SidebarView {
+     fn chat_list_menu_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+         let state = self.state.clone();
+         let section_ids = self.section_ids.borrow().clone();
+-        let read_only = self.state.read(cx).mode.read_only;
++        let read_only = self.state.read(cx).read_only();
+         Button::new("chat-list-more")
+             .icon(IconName::Ellipsis)
+             .ghost()
+@@ -796,7 +796,7 @@ impl SidebarView {
+ 
+     fn channel_list_menu_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+         let state = self.state.clone();
+-        let read_only = self.state.read(cx).mode.read_only;
++        let read_only = self.state.read(cx).read_only();
+         let view = cx.entity().downgrade();
+         let team_ids: Vec<String> = self
+             .state
+@@ -1344,7 +1344,7 @@ impl SidebarView {
+             };
+             let menu = MenuContext::new(&self.state, cx);
+             let section_menus =
+-                section_menu_targets(&sections, &state.directory, state.mode.read_only);
++                section_menu_targets(&sections, &state.directory, state.read_only());
+             *self.section_ids.borrow_mut() =
+                 sections.iter().map(|section| section.id.clone()).collect();
+             (sections, section_menus, menu, state.local_previews.clone())
 diff --git a/crates/app/src/views/splash.rs b/crates/app/src/views/splash.rs
-index 91aedd77aa7df82bda885e6b468b23d54950c531..5afd2d3cede9bdeb52a4882cc70a509f1c3cd74a 100644
+index 91aedd77aa7df82bda885e6b468b23d54950c531..847899f73227a6ec1e2301b1f0070462246a78e8 100644
 --- a/crates/app/src/views/splash.rs
 +++ b/crates/app/src/views/splash.rs
 @@ -1,4 +1,5 @@
@@ -4203,6 +4788,141 @@ index 91aedd77aa7df82bda885e6b468b23d54950c531..5afd2d3cede9bdeb52a4882cc70a509f
  
  use gpui_kit::component::v_flex;
  use gpui_kit::prelude::FluentBuilder as _;
+@@ -14,6 +15,9 @@ const MIN_VISIBLE: Duration = Duration::from_millis(400);
+ const STARTING_FOR: Duration = Duration::from_millis(300);
+ const HINT_AFTER: Duration = Duration::from_secs(8);
+ const GIVE_UP_AFTER: Duration = Duration::from_secs(30);
++/// In the browser there is no window to wait for: a server that is down or not signed in shows
++/// the saved copy (empty on a first visit) with its banner after this long.
++const WEB_OFFLINE_GIVE_UP_AFTER: Duration = Duration::from_secs(5);
+ const FADE_OUT: Duration = Duration::from_millis(220);
+ pub const CONTENT_RISE: Duration = Duration::from_millis(260);
+ pub const CONTENT_RISE_OFFSET: f32 = 8.;
+@@ -42,6 +46,8 @@ pub struct StartupFacts<'a> {
+     pub opening: Option<String>,
+     /// The host the sign-in window shows, while it is open.
+     pub sign_in_host: Option<&'a str>,
++    /// The browser build: no sign-in window, content shows at once, offline is read-only.
++    pub web: bool,
+ }
+ 
+ #[derive(Debug, Clone, PartialEq, Eq)]
+@@ -70,13 +76,30 @@ pub fn phase(facts: &StartupFacts) -> Phase {
+         return phase;
+     }
+     let content_ready = facts.has_chats || facts.synced || facts.demo;
+-    if facts.elapsed >= MIN_VISIBLE && content_ready && facts.opening.is_none() {
++    // A saved copy in the browser is on screen at once; the minimum only keeps a native splash
++    // from flashing.
++    let min_visible = if facts.web {
++        Duration::ZERO
++    } else {
++        MIN_VISIBLE
++    };
++    if facts.elapsed >= min_visible && content_ready && facts.opening.is_none() {
+         return Phase::Ready;
+     }
+-    let signing_in = matches!(facts.connection, ConnectionState::LoginRequired);
++    let signing_in = !facts.web && matches!(facts.connection, ConnectionState::LoginRequired);
+     if facts.elapsed >= GIVE_UP_AFTER && !(signing_in && !content_ready) {
+         return Phase::Ready;
+     }
++    if facts.web
++        && !content_ready
++        && facts.elapsed >= WEB_OFFLINE_GIVE_UP_AFTER
++        && !matches!(
++            facts.connection,
++            ConnectionState::Connecting | ConnectionState::Online
++        )
++    {
++        return Phase::Ready;
++    }
+     let late_hint =
+         (facts.elapsed >= HINT_AFTER && !content_ready).then(|| tr("auth.splash.first_start_hint"));
+     let loading = |status: String| Phase::Loading {
+@@ -84,7 +107,7 @@ pub fn phase(facts: &StartupFacts) -> Phase {
+         running: true,
+         hint: late_hint.clone(),
+     };
+-    if matches!(facts.connection, ConnectionState::LoginRequired) {
++    if signing_in {
+         return Phase::Loading {
+             status: tr("auth.splash.awaiting_browser"),
+             running: false,
+@@ -101,6 +124,8 @@ pub fn phase(facts: &StartupFacts) -> Phase {
+         ));
+     }
+     match facts.connection {
++        // The browser build is not signing in to anything: it is waiting for the server.
++        ConnectionState::Connecting if facts.web => loading(tr("auth.splash.loading_chats")),
+         ConnectionState::Connecting => loading(tr("auth.splash.signing_in")),
+         ConnectionState::Online => loading(tr("auth.splash.loading_chats")),
+         _ => loading(tr("auth.splash.cannot_reach")),
+@@ -344,6 +369,7 @@ mod tests {
+             demo: false,
+             opening: None,
+             sign_in_host: None,
++            web: false,
+         }
+     }
+ 
+@@ -405,6 +431,56 @@ mod tests {
+         assert_eq!(phase(&synced), Phase::Ready);
+     }
+ 
++    #[test]
++    fn the_browser_shows_a_saved_copy_at_once() {
++        let connecting = ConnectionState::Connecting;
++        let warm = StartupFacts {
++            has_chats: true,
++            web: true,
++            ..facts(0, &connecting)
++        };
++        assert_eq!(phase(&warm), Phase::Ready);
++        // Natively the same facts keep the splash for its minimum.
++        let native = StartupFacts { web: false, ..warm };
++        assert!(matches!(phase(&native), Phase::Loading { .. }));
++    }
++
++    #[test]
++    fn the_browser_never_says_signing_in_and_never_waits_for_a_window() {
++        let web = |elapsed, connection| StartupFacts {
++            web: true,
++            ..facts(elapsed, connection)
++        };
++        let connecting = ConnectionState::Connecting;
++        let loading = status(phase(&web(1000, &connecting)));
++        assert_eq!(loading, crate::i18n::tr("auth.splash.loading_chats"));
++        assert_ne!(loading, crate::i18n::tr("auth.splash.signing_in"));
++        // Not signed in on the server, or the server down, and nothing saved: the page shows
++        // (empty, with its read-only banner) instead of waiting.
++        let login = ConnectionState::LoginRequired;
++        let Phase::Loading { status: text, .. } = phase(&web(1000, &login)) else {
++            panic!("loading")
++        };
++        assert_ne!(text, crate::i18n::tr("auth.splash.awaiting_browser"));
++        assert_eq!(phase(&web(5000, &login)), Phase::Ready);
++        let down = ConnectionState::Failed("down".to_owned());
++        assert_eq!(phase(&web(5000, &down)), Phase::Ready);
++        // A server that is only slow keeps the splash until the usual give-up.
++        assert!(matches!(phase(&web(20_000, &connecting)), Phase::Loading { .. }));
++        assert_eq!(phase(&web(30_000, &connecting)), Phase::Ready);
++    }
++
++    #[test]
++    fn the_first_chat_page_ends_the_browser_splash() {
++        let online = ConnectionState::Online;
++        let first_page = StartupFacts {
++            has_chats: true,
++            web: true,
++            ..facts(1200, &online)
++        };
++        assert_eq!(phase(&first_page), Phase::Ready);
++    }
++
+     #[test]
+     fn sign_in_stops_the_bar_and_never_gives_up_without_content() {
+         let login = ConnectionState::LoginRequired;
 diff --git a/crates/app/src/views/text_viewer.rs b/crates/app/src/views/text_viewer.rs
 index 0922692144874c1696c000039e3abd0b2888fc89..6925cd3d3dcfc99ce15b5b99324b6bac0ce6caeb 100644
 --- a/crates/app/src/views/text_viewer.rs
@@ -4257,10 +4977,10 @@ index eebc58b30d52d3168035dfa06106f74d5a8dc892..772ab871f77776691758ba1819c7af35
      use store::Store;
 diff --git a/crates/app/src/web_entry.rs b/crates/app/src/web_entry.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..d5091cc581f534ff80008ed9067bd48f787a543f
+index 0000000000000000000000000000000000000000..62143e57414feaef41cdf94268e7965b35d6e2c1
 --- /dev/null
 +++ b/crates/app/src/web_entry.rs
-@@ -0,0 +1,209 @@
+@@ -0,0 +1,237 @@
 +//! The browser entry: opens the app's real main window on the web platform.
 +//!
 +//! There is no sign-in flow here. The same-origin bridge (`./bridge/request`, see
@@ -4305,6 +5025,34 @@ index 0000000000000000000000000000000000000000..d5091cc581f534ff80008ed9067bd48f
 +            log::warn!("saved database {name} not restored: {error}");
 +            false
 +        }
++    }
++}
++
++/// The name the home database is saved under: the page asks for it to tell a saved copy of the
++/// account from the other databases it keeps.
++pub fn home_database_name() -> String {
++    crate::data_path(app_base::orgs::HOME_DATABASE)
++        .to_string_lossy()
++        .into_owned()
++}
++
++/// Replaces the home database by the server's snapshot (taken at `synced_at`, unix seconds) and
++/// keeps this browser's drafts, outbox and settings. Call it after the saved images are restored
++/// and before [`start`]. Returns `"created"` or `"replaced"`, or the reason it was not seeded
++/// (the database is then what it was).
++pub fn seed_database(bytes: &[u8], synced_at: i64) -> Result<&'static str, String> {
++    let name = home_database_name();
++    match store::web_seed::seed_database(&name, bytes, synced_at) {
++        Ok(store::web_seed::Seeded::Fresh) => {
++            // Not "saved" yet: the page writes it to IndexedDB with the first save.
++            SAVED.with(|saved| saved.borrow_mut().remove(&name));
++            Ok("created")
++        }
++        Ok(store::web_seed::Seeded::Merged) => {
++            SAVED.with(|saved| saved.borrow_mut().remove(&name));
++            Ok("replaced")
++        }
++        Err(error) => Err(error.to_string()),
 +    }
 +}
 +
@@ -5110,10 +5858,10 @@ index 0000000000000000000000000000000000000000..20e0920dd4c1a239820523f628d753c9
 +}
 diff --git a/crates/calling-wire/src/devices.rs b/crates/calling-wire/src/devices.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..cb1aa25ae4826d6c95df8381629ad3d51685a0ce
+index 0000000000000000000000000000000000000000..78196495877aa0773fdd8efc8a69796fdb8c5e4e
 --- /dev/null
 +++ b/crates/calling-wire/src/devices.rs
-@@ -0,0 +1,112 @@
+@@ -0,0 +1,216 @@
 +#![allow(unused_imports)]
 +use serde_json::Value;
 +use std::path::PathBuf;
@@ -5224,6 +5972,110 @@ index 0000000000000000000000000000000000000000..cb1aa25ae4826d6c95df8381629ad3d5
 +            DeviceChoice::SystemDefault
 +        }
 +        _ => choice.clone(),
++    }
++}
++
++/// Whether `device` records what a sink plays (a PulseAudio or PipeWire `.monitor` source, or
++/// the description "Monitor of ..." that goes with it). Looked at in both the name and the
++/// guid, because which of them carries the source name depends on the audio server.
++pub fn is_monitor(device: &AudioDevice) -> bool {
++    let monitor = |text: &str| {
++        let text = text.trim().to_ascii_lowercase();
++        text.ends_with(".monitor") || text.starts_with("monitor of ")
++    };
++    monitor(&device.name) || monitor(&device.guid)
++}
++
++/// The listed device a *pinned* choice means, for a server that must never fall back to the
++/// system default of a machine nobody sits at:
++///
++/// * `Device(text)` is the device whose key, guid or name is `text` (case-insensitive), even a
++///   monitor, because it was named. A missing device is `None`, not the default, and so is an
++///   empty `text`.
++/// * `SystemDefault` is the system alias (or the first device) but never a monitor.
++pub fn resolve_pinned<'a>(devices: &'a [AudioDevice], choice: &DeviceChoice) -> Option<&'a AudioDevice> {
++    match choice {
++        DeviceChoice::Device(text) => {
++            let text = text.trim();
++            (!text.is_empty())
++                .then(|| {
++                    devices.iter().find(|device| {
++                        [device.key(), device.guid.clone(), device.name.clone()]
++                            .iter()
++                            .any(|candidate| !candidate.is_empty() && candidate.eq_ignore_ascii_case(text))
++                    })
++                })
++                .flatten()
++        }
++        DeviceChoice::SystemDefault => {
++            let usable = || devices.iter().filter(|device| !is_monitor(device));
++            usable().find(|device| device.is_system_alias()).or_else(|| usable().next())
++        }
++    }
++}
++
++#[cfg(test)]
++mod pinned_tests {
++    use super::*;
++
++    fn device(index: u16, guid: &str, name: &str) -> AudioDevice {
++        AudioDevice { index, guid: guid.into(), name: name.into() }
++    }
++
++    fn live_inputs() -> Vec<AudioDevice> {
++        vec![
++            device(0, "call_out.monitor", "Monitor of Call Out"),
++            device(1, "obs_virtual_mic", "OBS Virtual Mic"),
++        ]
++    }
++
++    #[test]
++    fn a_named_device_matches_by_guid_or_name_in_any_case() {
++        let inputs = live_inputs();
++        for text in ["obs_virtual_mic", "OBS_VIRTUAL_MIC", "OBS Virtual Mic", " obs virtual mic "] {
++            let found = resolve_pinned(&inputs, &DeviceChoice::Device(text.into()));
++            assert_eq!(found.map(|device| device.index), Some(1), "{text}");
++        }
++    }
++
++    #[test]
++    fn a_missing_named_device_is_nothing_never_the_default() {
++        let inputs = vec![device(0, "default", "Default"), device(1, "call_out.monitor", "Monitor of Call Out")];
++        assert_eq!(resolve_pinned(&inputs, &DeviceChoice::Device("obs_virtual_mic".into())), None);
++        assert_eq!(resolve_pinned(&inputs, &DeviceChoice::Device(String::new())), None);
++        assert_eq!(resolve_pinned(&inputs, &DeviceChoice::Device("  ".into())), None);
++        assert_eq!(resolve_pinned(&[], &DeviceChoice::Device("x".into())), None);
++    }
++
++    #[test]
++    fn a_monitor_is_chosen_only_by_name() {
++        let inputs = live_inputs();
++        let named = resolve_pinned(&inputs, &DeviceChoice::Device("call_out.monitor".into()));
++        assert_eq!(named.map(|device| device.index), Some(0));
++        // The system default never lands on a monitor, even when it is the first device.
++        assert_eq!(
++            resolve_pinned(&inputs, &DeviceChoice::SystemDefault).map(|device| device.index),
++            Some(1)
++        );
++        assert_eq!(resolve_pinned(&inputs[..1], &DeviceChoice::SystemDefault), None);
++    }
++
++    #[test]
++    fn monitors_are_recognised_in_either_field() {
++        assert!(is_monitor(&device(0, "alsa_output.x.monitor", "Built-in")));
++        assert!(is_monitor(&device(0, "", "Monitor of Call Out")));
++        assert!(is_monitor(&device(0, "X.MONITOR", "")));
++        assert!(!is_monitor(&device(0, "obs_virtual_mic", "OBS Virtual Mic")));
++        assert!(!is_monitor(&device(0, "monitor_arm", "Monitoring mic")));
++    }
++
++    #[test]
++    fn the_default_alias_wins_over_other_devices() {
++        let outputs = vec![device(0, "call_out", "Call Out"), device(1, "default", "Default")];
++        assert_eq!(
++            resolve_pinned(&outputs, &DeviceChoice::SystemDefault).map(|device| device.index),
++            Some(1)
++        );
 +    }
 +}
 diff --git a/crates/calling-wire/src/diagnostics.rs b/crates/calling-wire/src/diagnostics.rs
@@ -8299,7 +9151,7 @@ index aa0dedc613d9922bf3a5532594aba3d6e61f73dc..3a69f8fea817fe2db03e3ef3469fe379
  
  [target.'cfg(windows)'.dependencies]
 diff --git a/crates/calling/src/audio_io.rs b/crates/calling/src/audio_io.rs
-index 6933d2b0f22c48eb412340d169414848e5190df3..c60ce2ffca9bc8f2aaa466ecf5cd38c6b780291d 100644
+index 6933d2b0f22c48eb412340d169414848e5190df3..aeae365a9d5e5608b6288f690f4541a311007e61 100644
 --- a/crates/calling/src/audio_io.rs
 +++ b/crates/calling/src/audio_io.rs
 @@ -1,3 +1,4 @@
@@ -8307,6 +9159,30 @@ index 6933d2b0f22c48eb412340d169414848e5190df3..c60ce2ffca9bc8f2aaa466ecf5cd38c6
  use std::sync::Arc;
  use std::sync::atomic::{AtomicBool, Ordering};
  use std::time::Duration;
+@@ -9,7 +10,7 @@ use tokio::task::JoinHandle;
+ use tokio::time::interval;
+ 
+ use crate::audio::{ClipGenerator, FRAME_SAMPLES, SAMPLE_RATE, SineGenerator};
+-use crate::devices::{self, DeviceChoice};
++use crate::devices::{self, DeviceChoice, Flow};
+ use crate::mic_processing::{DeviceTrackOptions, MicSettings};
+ 
+ const TONE_AMPLITUDE: f32 = 0.3;
+@@ -77,8 +78,12 @@ impl AudioSetup {
+         } else {
+             (None, None)
+         };
+-        let has_input = recording_devices.is_some_and(|count| count > 0);
+-        let has_output = playout_devices.is_some_and(|count| count > 0);
++        // Pinned devices (`devices::set_pinned`): a named microphone or speaker that is not
++        // there means no microphone (listen only) or no playback, never the system default.
++        let has_input = recording_devices.is_some_and(|count| count > 0)
++            && devices::choice_available(factory, Flow::Capture, input);
++        let has_output = playout_devices.is_some_and(|count| count > 0)
++            && devices::choice_available(factory, Flow::Render, output);
+         // Another call (a held one next to a consult call) already records.
+         let mut microphone_in_use = has_input
+             && factory.platform_adm_ref_count() > 1
 diff --git a/crates/calling/src/background.rs b/crates/calling/src/background.rs
 index 89db0d86ef9a78a3fae95df4c038c9a0a2ac88f6..01e79d78b40cf2b3fb30e8678536df80ef3a5077 100644
 --- a/crates/calling/src/background.rs
@@ -8353,6 +9229,23 @@ index e7875d3ff8988a8ad9edf6782b163bfa1e744dff..a5ca6c03dde9b4e2fd91dd03915ea58f
  
  #[derive(Debug, Clone, PartialEq, Eq)]
  pub struct RoomAssignment {
+diff --git a/crates/calling/src/call/audio_switch.rs b/crates/calling/src/call/audio_switch.rs
+index 6ce6ada0e979a99e4e38d6f15254f144b3e62b70..f8a1fe9126b323b6745b7b7a5284967231a35e48 100644
+--- a/crates/calling/src/call/audio_switch.rs
++++ b/crates/calling/src/call/audio_switch.rs
+@@ -86,6 +86,12 @@ pub(super) fn follow_device_change(
+                 };
+                 (still_present.index, false, true)
+             }
++            Reselect::Lost => {
++                // Pinned devices: the device in use is gone and nothing takes its place.
++                timeline.record("device lost", format!("{flow:?} {choice:?}: nothing replaces it"));
++                *applied = None;
++                return true;
++            }
+             Reselect::Select(index) => (index, false, false),
+             Reselect::FallBack(index) => (index, true, false),
+         };
 diff --git a/crates/calling/src/call/commands.rs b/crates/calling/src/call/commands.rs
 index db2ffd5c1e1cc480db5288596ccbb4ef6f2bd55d..b2281b69236c0e1a8a8b6acac4e81c406c667f42 100644
 --- a/crates/calling/src/call/commands.rs
@@ -8362,6 +9255,39 @@ index db2ffd5c1e1cc480db5288596ccbb4ef6f2bd55d..b2281b69236c0e1a8a8b6acac4e81c40
  use std::sync::Arc;
  
  use tokio::sync::Mutex;
+diff --git a/crates/calling/src/call/media_ticks.rs b/crates/calling/src/call/media_ticks.rs
+index f0d4087f0a0e311676fe394472e63d22e3f67159..ac61abe0f909b7d77d68f3fcf8bedd1002f6f0ff 100644
+--- a/crates/calling/src/call/media_ticks.rs
++++ b/crates/calling/src/call/media_ticks.rs
+@@ -338,6 +338,7 @@ pub(super) async fn on_device_settle(
+                 timeline,
+                 control,
+             );
++            let output_before = s.applied_output.clone();
+             let output_changed = follow_device_change(
+                 Flow::Render,
+                 (&previous.outputs, &s.device_lists.outputs),
+@@ -348,6 +349,20 @@ pub(super) async fn on_device_settle(
+                 timeline,
+                 control,
+             );
++            if devices::pinned() {
++                // Pinned devices never fall back to the system default: a device that went
++                // away leaves a listen-only call or one without playback until it is back.
++                use libwebrtc::peer_connection_factory::native::PeerConnectionFactoryExt;
++                if input_before.is_some() && s.applied_input.is_none() {
++                    s.factory.stop_recording();
++                    control.send(CallUpdate::ListenOnly(true));
++                } else if input_before.is_none() && s.applied_input.is_some() {
++                    control.send(CallUpdate::ListenOnly(false));
++                }
++                if output_before.is_some() && s.applied_output.is_none() {
++                    s.factory.stop_playout();
++                }
++            }
+             super::mic_start::note_input_switch(s, input_started.get());
+             // Opening a Bluetooth microphone can itself touch the endpoint. While it opens, only
+             // another device starts a new open, or the open would never finish.
 diff --git a/crates/calling/src/call/mod.rs b/crates/calling/src/call/mod.rs
 index 6fc523af77d9d3de4691a62742087bef9faef33d..6828ed552d30b29cb2d9336e5f600d5760e42fa2 100644
 --- a/crates/calling/src/call/mod.rs
@@ -8918,12 +9844,13 @@ index 1a506e6342a715f4d8e66f003010496e4e16687e..6f4931b7afa5777ffa47b70e4462966a
      #[test]
      fn setup_takes_the_latest_background_without_reordering_other_commands() {
 diff --git a/crates/calling/src/devices.rs b/crates/calling/src/devices.rs
-index 9829914e630454810d71f537eb1901b54eef70da..974b24c82c8f468bc0d8cb831a875b012625d862 100644
+index 9829914e630454810d71f537eb1901b54eef70da..171396b6f381fdb622bf51be2875d05eab99aa37 100644
 --- a/crates/calling/src/devices.rs
 +++ b/crates/calling/src/devices.rs
-@@ -1,79 +1,16 @@
+@@ -1,82 +1,58 @@
 +pub use calling_wire::devices::*;
  use std::sync::OnceLock;
++use std::sync::atomic::{AtomicBool, Ordering};
  
  use libwebrtc::peer_connection_factory::PeerConnectionFactory;
  use libwebrtc::peer_connection_factory::native::PeerConnectionFactoryExt;
@@ -8937,14 +9864,14 @@ index 9829914e630454810d71f537eb1901b54eef70da..974b24c82c8f468bc0d8cb831a875b01
 -    pub guid: String,
 -    pub name: String,
 -}
--
+ 
 -#[derive(Debug, Clone, Default, PartialEq, Eq)]
 -pub enum DeviceChoice {
 -    #[default]
 -    SystemDefault,
 -    Device(String),
 -}
--
+ 
 -#[derive(Debug, Clone, PartialEq, Eq)]
 -pub struct DeviceEntry {
 -    pub choice: DeviceChoice,
@@ -8973,7 +9900,19 @@ index 9829914e630454810d71f537eb1901b54eef70da..974b24c82c8f468bc0d8cb831a875b01
 -            .iter()
 -            .any(|prefix| name.starts_with(prefix) || guid == *prefix)
 -    }
--}
++
++
++static FACTORY: OnceLock<PeerConnectionFactory> = OnceLock::new();
++
++static PINNED: AtomicBool = AtomicBool::new(false);
++
++/// Pinned devices (a headless server, `web-backend`): a named device that is not there is
++/// never replaced by the system default. The call is listen-only (no microphone) or plays
++/// nothing instead, and the system default itself never lands on a monitor source. Process
++/// wide, set once before the first call; off by default, which is the desktop behavior.
++pub fn set_pinned(pinned: bool) {
++    PINNED.store(pinned, Ordering::SeqCst);
+ }
  
 -pub fn menu_entries(devices: &[AudioDevice]) -> Vec<DeviceEntry> {
 -    let default_entry = DeviceEntry {
@@ -8988,21 +9927,95 @@ index 9829914e630454810d71f537eb1901b54eef70da..974b24c82c8f468bc0d8cb831a875b01
 -            label: device.name.clone(),
 -        });
 -    std::iter::once(default_entry).chain(named).collect()
--}
++pub fn pinned() -> bool {
++    PINNED.load(Ordering::SeqCst)
+ }
  
 -impl DeviceLists {
 -    pub fn input_entries(&self) -> Vec<DeviceEntry> {
 -        menu_entries(&self.inputs)
--    }
++/// `calling_wire::devices::present_or_default`, except that pinned devices keep a missing
++/// choice as it is.
++pub fn present_or_default(devices: &[AudioDevice], choice: &DeviceChoice) -> DeviceChoice {
++    if pinned() {
++        choice.clone()
++    } else {
++        calling_wire::devices::present_or_default(devices, choice)
+     }
++}
  
 -    pub fn output_entries(&self) -> Vec<DeviceEntry> {
 -        menu_entries(&self.outputs)
--    }
--}
++/// Whether a call can use `choice` at all: always, except pinned devices, where a named device
++/// has to be listed and the default must not be a monitor.
++pub fn choice_available(factory: &PeerConnectionFactory, flow: Flow, choice: &DeviceChoice) -> bool {
++    if !pinned() {
++        return true;
+     }
++    let lists = enumerate(factory);
++    let devices = match flow {
++        Flow::Capture => &lists.inputs,
++        Flow::Render => &lists.outputs,
++    };
++    resolve_pinned(devices, choice).is_some()
+ }
  
- static FACTORY: OnceLock<PeerConnectionFactory> = OnceLock::new();
- 
-@@ -234,40 +171,8 @@ pub fn disconnect_notice(
+-static FACTORY: OnceLock<PeerConnectionFactory> = OnceLock::new();
+-
+ pub fn shared_factory() -> PeerConnectionFactory {
+     FACTORY.get_or_init(PeerConnectionFactory::default).clone()
+ }
+@@ -146,6 +122,9 @@ pub fn resolve_index(
+     choice: &DeviceChoice,
+     system_default: Option<&str>,
+ ) -> Option<u16> {
++    if pinned() {
++        return resolve_pinned(devices, choice).map(|device| device.index);
++    }
+     match choice {
+         DeviceChoice::SystemDefault => system_default
+             .and_then(|id| {
+@@ -172,6 +151,8 @@ pub struct AppliedDevice {
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub enum Reselect {
+     Keep,
++    /// Pinned devices only: the device in use is gone. Nothing replaces it.
++    Lost,
+     Select(u16),
+     FallBack(u16),
+ }
+@@ -200,11 +181,29 @@ pub fn reselect(
+     devices: &[AudioDevice],
+     choice: &DeviceChoice,
+     system_default: Option<&str>,
++) -> Reselect {
++    reselect_as(pinned(), applied, devices, choice, system_default)
++}
++
++fn reselect_as(
++    pinned: bool,
++    applied: Option<&AppliedDevice>,
++    devices: &[AudioDevice],
++    choice: &DeviceChoice,
++    system_default: Option<&str>,
+ ) -> Reselect {
+     let unchanged = |index: u16| device_at(devices, index).as_ref() == applied;
+-    match resolve_index(devices, choice, system_default) {
++    let resolved = if pinned {
++        resolve_pinned(devices, choice).map(|device| device.index)
++    } else {
++        resolve_index(devices, choice, system_default)
++    };
++    match resolved {
+         Some(index) if unchanged(index) => Reselect::Keep,
+         Some(index) => Reselect::Select(index),
++        None if pinned => {
++            if applied.is_some() { Reselect::Lost } else { Reselect::Keep }
++        }
+         None => match resolve_index(devices, &DeviceChoice::SystemDefault, system_default) {
+             Some(index) if !unchanged(index) && matches!(choice, DeviceChoice::Device(_)) => {
+                 Reselect::FallBack(index)
+@@ -234,40 +233,8 @@ pub fn disconnect_notice(
      })
  }
  
@@ -9043,6 +10056,30 @@ index 9829914e630454810d71f537eb1901b54eef70da..974b24c82c8f468bc0d8cb831a875b01
  
  /// The microphone our own capture opens, with the device name it is matched by.
  #[derive(Debug, Clone, PartialEq, Eq)]
+@@ -857,4 +824,23 @@ mod tests {
+         let entries = menu_entries(&[device(0, "  ", "g")]);
+         assert_eq!(entries.len(), 1);
+     }
++
++    #[test]
++    fn pinned_devices_are_lost_not_replaced() {
++        let with = |list: &[(u16, &str)]| -> Vec<AudioDevice> {
++            list.iter().map(|(index, guid)| device(*index, guid, guid)).collect()
++        };
++        let before = with(&[(0, "default"), (1, "call_out.monitor"), (2, "obs_virtual_mic")]);
++        let after = with(&[(0, "default"), (1, "call_out.monitor")]);
++        let choice = DeviceChoice::Device("obs_virtual_mic".into());
++        let applied = applied_device(&before, &choice, None);
++        // Unpinned, the device going away falls back to the default.
++        assert_eq!(reselect_as(false, applied.as_ref(), &after, &choice, None), Reselect::FallBack(0));
++        // Pinned, it is lost, and the monitor is no candidate.
++        assert_eq!(reselect_as(true, applied.as_ref(), &after, &choice, None), Reselect::Lost);
++        // Nothing was in use: nothing to lose.
++        assert_eq!(reselect_as(true, None, &after, &choice, None), Reselect::Keep);
++        // When it comes back it is selected again.
++        assert_eq!(reselect_as(true, None, &before, &choice, None), Reselect::Select(2));
++    }
+ }
 diff --git a/crates/calling/src/diagnostics.rs b/crates/calling/src/diagnostics.rs
 index 9000f1c4f358238d869d91e7ae35364a1e05f6e1..626398360cd649cf0d11f35514195075e05bbf69 100644
 --- a/crates/calling/src/diagnostics.rs
@@ -9302,7 +10339,7 @@ index 29939e9ef392580453e9ad0e02f0f7c7fca4d604..00000000000000000000000000000000
 -    }
 -}
 diff --git a/crates/calling/src/engine.rs b/crates/calling/src/engine.rs
-index 05f6271ae344f6b61d1e84c2b153f7b5bc977b13..406fdda140a953ac330e9dcad5c5f318510dd5a5 100644
+index 05f6271ae344f6b61d1e84c2b153f7b5bc977b13..582be0953a79c84d2db4365451485c6b3064c0db 100644
 --- a/crates/calling/src/engine.rs
 +++ b/crates/calling/src/engine.rs
 @@ -1,3 +1,4 @@
@@ -9351,7 +10388,48 @@ index 05f6271ae344f6b61d1e84c2b153f7b5bc977b13..406fdda140a953ac330e9dcad5c5f318
  
  enum RingCommand {
      Accept(AcceptMode, oneshot::Sender<Option<CallHandle>>),
-@@ -527,7 +506,7 @@ async fn pump_realtime(mut realtime: Realtime, inner: Arc<Inner>, mut stop: ones
+@@ -168,6 +147,8 @@ pub(crate) struct Inner {
+     next_ring_id: AtomicU64,
+     default_camera: Mutex<DeviceChoice>,
+     default_mic: Mutex<MicSettings>,
++    default_input: Mutex<DeviceChoice>,
++    default_output: Mutex<DeviceChoice>,
+     runtime: tokio::runtime::Handle,
+     events: mpsc::UnboundedSender<EngineEvent>,
+     stop: Mutex<Option<oneshot::Sender<()>>>,
+@@ -273,6 +254,8 @@ impl Inner {
+                 .expect("default camera lock")
+                 .clone(),
+             mic: *self.default_mic.lock().expect("default mic lock"),
++            input: self.default_input.lock().expect("default input lock").clone(),
++            output: self.default_output.lock().expect("default output lock").clone(),
+             ..CallOptions::default()
+         }
+     }
+@@ -387,6 +370,8 @@ impl CallEngine {
+             relay: RelayCache::default(),
+             default_camera: Mutex::new(DeviceChoice::SystemDefault),
+             default_mic: Mutex::new(MicSettings::default()),
++            default_input: Mutex::new(DeviceChoice::SystemDefault),
++            default_output: Mutex::new(DeviceChoice::SystemDefault),
+             runtime: tokio::runtime::Handle::current(),
+             events,
+             stop: Mutex::new(Some(stop)),
+@@ -468,6 +453,13 @@ impl CallEngine {
+             .expect("default camera lock") = camera;
+     }
+ 
++    /// The microphone and speaker every later call starts with (the system default unless a
++    /// server pins them; see `devices::set_pinned`).
++    pub fn set_default_audio_devices(&self, input: DeviceChoice, output: DeviceChoice) {
++        *self.inner.default_input.lock().expect("default input lock") = input;
++        *self.inner.default_output.lock().expect("default output lock") = output;
++    }
++
+     pub fn set_default_mic(&self, mic: MicSettings) {
+         *self.inner.default_mic.lock().expect("default mic lock") = mic;
+     }
+@@ -527,7 +519,7 @@ async fn pump_realtime(mut realtime: Realtime, inner: Arc<Inner>, mut stop: ones
                  Some(RealtimeEvent::Endpoint(endpoint)) => *inner.endpoint.lock().expect("endpoint lock") = endpoint,
                  Some(RealtimeEvent::Status(status)) => {
                      if last_status.as_ref() != Some(&status) {
@@ -9360,7 +10438,7 @@ index 05f6271ae344f6b61d1e84c2b153f7b5bc977b13..406fdda140a953ac330e9dcad5c5f318
                          last_status = Some(status);
                      }
                  }
-@@ -749,3 +728,16 @@ mod tests {
+@@ -749,3 +741,16 @@ mod tests {
          assert!(calling_realtime_config(true, calling_instance_names()).forward_callbacks);
      }
  }
@@ -11734,7 +12812,7 @@ index 8879c494a516a1da9b7fd65ae26793e43d4822d6..20be046855d8af7c4f50ab87b59900b8
  #[derive(Debug, Clone, PartialEq)]
  pub enum InviteTarget {
 diff --git a/crates/calling/src/software_audio.rs b/crates/calling/src/software_audio.rs
-index ae33188120930ad3ee8002ab150039dc9826d6af..73b090c35e5525be56ed8117ad0f211eeaf2f511 100644
+index ae33188120930ad3ee8002ab150039dc9826d6af..311f9cd014175a2741ba1b7cbbd9662839d593ab 100644
 --- a/crates/calling/src/software_audio.rs
 +++ b/crates/calling/src/software_audio.rs
 @@ -1,3 +1,4 @@
@@ -11742,6 +12820,18 @@ index ae33188120930ad3ee8002ab150039dc9826d6af..73b090c35e5525be56ed8117ad0f211e
  use std::sync::Arc;
  use std::sync::atomic::{AtomicBool, Ordering};
  use std::time::{Duration, Instant};
+@@ -133,6 +134,11 @@ pub struct SoftwareAudio {
+ 
+ impl SoftwareAudioPlan {
+     pub fn wanted(mic: MicSettings, sharing_sound: bool, uses_devices: bool) -> Option<Self> {
++        // Our own capture opens the system's default microphone and loopback itself, outside the
++        // ADM selection. Pinned devices (a server) never use it: no music mode, no shared sound.
++        if crate::devices::pinned() {
++            return None;
++        }
+         Self::wanted_on(mic, sharing_sound, uses_devices)
+     }
+ 
 diff --git a/crates/calling/src/state.rs b/crates/calling/src/state.rs
 deleted file mode 100644
 index b5fc71ff00e432d80fbbe9a3dac3638d7c5489b6..0000000000000000000000000000000000000000
@@ -12754,6 +13844,38 @@ index f1f316d37e96057669b4f7aa02aa3b1d5e6e9c59..b6f72f4886d47af0b0c6e72de846ace8
          Ok(CalDavClient {
              http,
              username: username.into(),
+diff --git a/crates/chatsvc/src/chat_listing.rs b/crates/chatsvc/src/chat_listing.rs
+index 4383dbd97350d968e0d5bacd976f455507e6eacf..30995b940b3ffe817fd53d3421c946f27e7c4b43 100644
+--- a/crates/chatsvc/src/chat_listing.rs
++++ b/crates/chatsvc/src/chat_listing.rs
+@@ -440,6 +440,27 @@ mod tests {
+         );
+     }
+ 
++    /// The web backend's history answers older pages for links of this shape (`web-backend`'s
++    /// `history::link`): the listing must follow them unchanged and read the answer's own link.
++    #[tokio::test]
++    async fn a_link_of_the_web_backends_history_is_followed_unchanged() {
++        let ours = "https://teams.cloud.microsoft/api/chatsvc/emea/v1/users/ME/conversations/19%3Aabc%40thread.v2/messages?startTime=1&syncState=mirror.71000&pageSize=50&view=msnp24Equivalent";
++        let next = "https://teams.cloud.microsoft/api/chatsvc/emea/v1/users/ME/conversations/19%3Aabc%40thread.v2/messages?startTime=1&syncState=mirror.21000&pageSize=50&view=msnp24Equivalent";
++        let transport = canned(vec![
++            json!({"messages": [{"id": "70000", "version": "70000"}, {"id": "21000"}], "_metadata": {"backwardLink": next}}),
++            json!({"messages": [{"id": "20000"}], "_metadata": {}}),
++        ]);
++        let listing = ChatListing::with_transport(&transport, "emea");
++        let page = listing.messages_at("19:abc@thread.v2", ours).await.unwrap();
++        assert_eq!(page.messages.len(), 2);
++        assert_eq!(page.older_link.as_deref(), Some(next));
++        let last = listing.messages_at("19:abc@thread.v2", next).await.unwrap();
++        assert!(last.older_link.is_none() && !last.older_unfollowed, "no link at the start of the history");
++        let requests = transport.requests.lock().unwrap();
++        assert_eq!(requests[0], ours);
++        assert_eq!(requests[1], next);
++    }
++
+     #[tokio::test]
+     async fn a_link_to_another_host_or_conversation_is_not_followed() {
+         let foreign = [
 diff --git a/crates/chatsvc/src/copilot.rs b/crates/chatsvc/src/copilot.rs
 index e35f8778cc2820f83bdab014ff1455950808e1cb..826c9584e01778e6f772862c585687d1228617ef 100644
 --- a/crates/chatsvc/src/copilot.rs
@@ -13459,6 +14581,74 @@ index 0000000000000000000000000000000000000000..5697f0e06a44476fc9f4820811a41c39
 +    });
 +    Ok(task)
 +}
+diff --git a/crates/chatsvc/src/user_profiles.rs b/crates/chatsvc/src/user_profiles.rs
+index 3cacdf46301e47543a94964f5375816bb58440a1..879f4591e2de29dc15783c0df98c773953fbcbce 100644
+--- a/crates/chatsvc/src/user_profiles.rs
++++ b/crates/chatsvc/src/user_profiles.rs
+@@ -1,3 +1,4 @@
++use futures_util::future::join_all;
+ use serde::{Deserialize, Serialize};
+ use serde_json::{Value, json};
+ use session::{Method, Request, SPACES, Scope, Session};
+@@ -13,6 +14,7 @@ const LIVE_PREFIX: &str = "8:live:";
+ const PROFILE_QUERY: &str =
+     "isMailAddress=false&enableGuest=true&includeIBBarredUsers=true&skypeTeamsInfo=true";
+ const PROFILES_PER_REQUEST: usize = 100;
++const LOOKUPS_IN_FLIGHT: usize = 4;
+ 
+ #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+ pub struct UserProfile {
+@@ -74,25 +76,35 @@ impl<T: CsaTransport> UserProfiles<T> {
+     }
+ 
+     async fn post_mris(&self, url: &str, user_ids: &[String]) -> Result<Vec<UserProfile>> {
++        // LOOKUPS_IN_FLIGHT requests at a time, answers kept in order: a first sync with hundreds
++        // of people was one request after the other, which held back the first screen.
++        let chunks: Vec<&[String]> = user_ids.chunks(PROFILES_PER_REQUEST).collect();
+         let mut profiles = Vec::new();
+-        for chunk in user_ids.chunks(PROFILES_PER_REQUEST) {
+-            let mris: Vec<Value> = chunk
+-                .iter()
+-                .map(|user_id| json!(format!("{ORGID_PREFIX}{user_id}")))
+-                .collect();
+-            let answer = self
+-                .transport
+-                .send(with_headers(Request::with_body(
+-                    Method::Post,
+-                    url.to_owned(),
+-                    Value::Array(mris),
+-                )))
+-                .await?;
+-            ensure_success(&answer)?;
+-            profiles.extend(parse_user_profiles(&answer.body));
++        for group in chunks.chunks(LOOKUPS_IN_FLIGHT) {
++            let answers = join_all(group.iter().map(|chunk| self.post_chunk(url, chunk))).await;
++            for answer in answers {
++                profiles.extend(answer?);
++            }
+         }
+         Ok(profiles)
+     }
++
++    async fn post_chunk(&self, url: &str, chunk: &[String]) -> Result<Vec<UserProfile>> {
++        let mris: Vec<Value> = chunk
++            .iter()
++            .map(|user_id| json!(format!("{ORGID_PREFIX}{user_id}")))
++            .collect();
++        let answer = self
++            .transport
++            .send(with_headers(Request::with_body(
++                Method::Post,
++                url.to_owned(),
++                Value::Array(mris),
++            )))
++            .await?;
++        ensure_success(&answer)?;
++        Ok(parse_user_profiles(&answer.body))
++    }
+ }
+ 
+ fn profile_items(body: &Value) -> Vec<&Value> {
 diff --git a/crates/core/Cargo.toml b/crates/core/Cargo.toml
 index 71eb53131cdf157a2071858e4e3eb88583096f70..841540bf725f40e008c892575f528bb0a451d081 100644
 --- a/crates/core/Cargo.toml
@@ -13581,6 +14771,79 @@ index fed04c86dc868bdb5dcfd0235171055535672ea2..7dc2df01a9ae710e7f078efa0807111e
                      }
                  }
                  Err(error) => {
+diff --git a/crates/core/src/native/source.rs b/crates/core/src/native/source.rs
+index 59ac3eec8e3b36d33aa61d0238bad0dfb14ca5a5..29e4b91c23aa32c95675b23a26c4bb378e1a12e8 100644
+--- a/crates/core/src/native/source.rs
++++ b/crates/core/src/native/source.rs
+@@ -19,6 +19,12 @@ use crate::error::{Error, Result};
+ use crate::remote::{ChatsPage, RemotePage};
+ 
+ const THREADS_IN_FLIGHT: usize = 6;
++/// How long the browser build waits for one chat's member list before it shows the chat with the
++/// roster it already has (none for a chat never synced). The chat service throttles `threads/*`
++/// (HTTP 429, the bridge then waits out `Retry-After`, 7 to 10 s), and the first page of chats
++/// must not wait for that: the next sync asks again, as the roster is not remembered.
++#[cfg(target_arch = "wasm32")]
++const ROSTER_WAIT: std::time::Duration = std::time::Duration::from_secs(4);
+ 
+ /// Profiles looked up so far; `None` when the directory does not know the id, such as a bot.
+ static PROFILES: LazyLock<Mutex<HashMap<String, Option<UserProfile>>>> =
+@@ -93,11 +99,18 @@ impl<'a> NativeChats<'a> {
+                 )
+             })
+             .collect();
+-        let rosters: Vec<Vec<NativeMember>> = stream::iter(keys)
+-            .map(|(chat_id, version)| Self::roster(&listing, chat_id, version))
+-            .buffered(THREADS_IN_FLIGHT)
++        // Unordered, so one slow thread does not keep the next ones from starting (`buffered` holds
++        // its window until the oldest request is done); the rosters are put back in page order.
++        let mut numbered: Vec<(usize, Vec<NativeMember>)> = stream::iter(keys.into_iter().enumerate())
++            .map(|(index, (chat_id, version))| {
++                let listing = &listing;
++                async move { (index, Self::roster_within(listing, chat_id, version).await) }
++            })
++            .buffer_unordered(THREADS_IN_FLIGHT)
+             .collect()
+             .await;
++        numbered.sort_by_key(|(index, _)| *index);
++        let rosters: Vec<Vec<NativeMember>> = numbered.into_iter().map(|(_, roster)| roster).collect();
+         let user_ids: Vec<String> = rosters
+             .iter()
+             .flatten()
+@@ -217,6 +230,33 @@ impl<'a> NativeChats<'a> {
+         ))
+     }
+ 
++    /// [`Self::roster`], and in the browser no longer than [`ROSTER_WAIT`]: after that the roster is
++    /// the one remembered for the chat (possibly out of date), or none.
++    async fn roster_within(
++        listing: &ChatListing<impl MessageTransport>,
++        chat_id: String,
++        version: String,
++    ) -> Vec<NativeMember> {
++        #[cfg(target_arch = "wasm32")]
++        {
++            let remembered = |chat_id: &str| {
++                ROSTERS
++                    .lock()
++                    .unwrap()
++                    .get(chat_id)
++                    .map(|(_, members)| members.clone())
++                    .unwrap_or_default()
++            };
++            let id = chat_id.clone();
++            match session::time::timeout(ROSTER_WAIT, Self::roster(listing, chat_id, version)).await {
++                Ok(roster) => roster,
++                Err(_) => remembered(&id),
++            }
++        }
++        #[cfg(not(target_arch = "wasm32"))]
++        Self::roster(listing, chat_id, version).await
++    }
++
+     async fn roster(
+         listing: &ChatListing<impl MessageTransport>,
+         chat_id: String,
 diff --git a/crates/core/src/people.rs b/crates/core/src/people.rs
 index e64ad842ce4568de5c4537786de633bc9bbbf652..ce71a09633df66d02b37b756cda45394fac6cd63 100644
 --- a/crates/core/src/people.rs
@@ -13606,6 +14869,33 @@ index 97ec5372cbaf0050315f7e137d51f08a5e96c786..11ad0f19ec619d9a531420ae917994e5
          locked(&self.receipts.pending).remove(conversation_id);
          self.refresh_receipts(conversation_id).await
      }
+diff --git a/crates/core/src/sidebar_sync.rs b/crates/core/src/sidebar_sync.rs
+index 9b6bc603e3cab6dcfde184b0c505f628fc72c9ad..72a896deb3bf1bbd5b90f1f559518275a8f4b182 100644
+--- a/crates/core/src/sidebar_sync.rs
++++ b/crates/core/src/sidebar_sync.rs
+@@ -94,6 +94,9 @@ impl<R: Remote> SyncEngine<R> {
+             let any_changed = self.any_chat_changed(&records)?;
+             self.store.upsert_chats(&records)?;
+             self.store_external_people().await?;
++            // The rosters and profiles this page cost are kept now, not when the whole sync is done:
++            // a sync that is cut short (a closed page, a throttled service) must not start over.
++            crate::native::save_caches(&self.store);
+             self.fill_kept_previews(&records)?;
+             kept_ids.extend(records.iter().map(|record| record.id.clone()));
+             hidden_ids.extend(hidden);
+@@ -107,6 +110,12 @@ impl<R: Remote> SyncEngine<R> {
+                 continuation = Some(link);
+                 break;
+             }
++            // More pages follow (up to the chat limit, one request each). Show what the first
++            // one stored now, so an empty app paints its chat list after one round trip rather
++            // than after all of them.
++            if refresh.pages == 1 {
++                let _ = self.events.send(CoreEvent::SidebarChanged);
++            }
+             page = self.remote.chats_at(&link).await?;
+         }
+         crate::native::refresh_saved_profiles();
 diff --git a/crates/graph/Cargo.toml b/crates/graph/Cargo.toml
 index dd5a434e53de8cb10acd686a6991683255adbd90..79b408b773aa331c9257a87f4825c9842c51bbd1 100644
 --- a/crates/graph/Cargo.toml
@@ -13860,10 +15150,10 @@ index d35e2c84d16c5d71868738ee4d8d63846127f947..fc3cfef416420d84b086409c091a02b8
  tokio = { workspace = true, features = ["test-util"] }
 diff --git a/crates/session/src/bridge_wire.rs b/crates/session/src/bridge_wire.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..0a6185456532f6fedde88c49faf3bd6b287a6d16
+index 0000000000000000000000000000000000000000..2cc3bfdbf46b1cf1547ced0b4fa68b6129ea237c
 --- /dev/null
 +++ b/crates/session/src/bridge_wire.rs
-@@ -0,0 +1,495 @@
+@@ -0,0 +1,525 @@
 +//! The wire format of the browser bridge, shared by both ends so it cannot drift.
 +//!
 +//! The browser `Session` (`web.rs`) serialises these types, the headless backend
@@ -14128,6 +15418,36 @@ index 0000000000000000000000000000000000000000..0a6185456532f6fedde88c49faf3bd6b
 +    pub protocol: u32,
 +    /// `"ready"` once the backend has a session; otherwise why not.
 +    pub session: String,
++    /// Whether the backend currently holds a signed-in session (mirrors `session == "ready"`).
++    #[serde(default, rename = "signedIn")]
++    pub signed_in: bool,
++    /// Whether the call engine is ready on the backend.
++    #[serde(default)]
++    pub calls: bool,
++    /// Unix seconds of the last successful mirror sync, if there has been one.
++    #[serde(default, rename = "mirrorSyncedAt")]
++    pub mirror_synced_at: Option<i64>,
++    /// How far the server-side history of every conversation has come; absent when the backend
++    /// keeps none (an older backend, or `--no-mirror`).
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub mirror: Option<MirrorHealth>,
++}
++
++/// `mirror` in the health body: the progress of the history backfill.
++#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
++pub struct MirrorHealth {
++    /// Conversations the backfill walks.
++    pub conversations: u32,
++    /// Of those, the ones whose history is complete (or reaches the age limit).
++    pub complete: u32,
++    /// Messages kept on the server.
++    pub messages: u64,
++    /// Unix seconds of the oldest message kept.
++    #[serde(default)]
++    pub oldest: Option<i64>,
++    /// Every conversation is finished.
++    #[serde(default, rename = "backfillDone")]
++    pub backfill_done: bool,
 +}
 +
 +/// A session failure, so the browser can raise the same [`Error`] the native session would.
@@ -14526,7 +15846,7 @@ index fb2b5a48f0555d5419226155f8ec955bda7a6f4c..eca17dd8f0e74c5b171065bcc5b7dc58
      use super::*;
  
 diff --git a/crates/session/src/lib.rs b/crates/session/src/lib.rs
-index 483ddf39132765ff598774a5a266582a2dfda176..93bc464784d4fec9fa9698b59f005e78c3b4f80a 100644
+index 483ddf39132765ff598774a5a266582a2dfda176..50698590a32919721fc4bd654c96c28d741c2dd6 100644
 --- a/crates/session/src/lib.rs
 +++ b/crates/session/src/lib.rs
 @@ -1,26 +1,35 @@
@@ -14566,7 +15886,7 @@ index 483ddf39132765ff598774a5a266582a2dfda176..93bc464784d4fec9fa9698b59f005e78
  pub use native::ensure_crypto_provider;
  pub use page_script::token_acquirer_script;
  pub use personal_account::is_consumer_token_refused;
-@@ -29,8 +38,16 @@ pub use request::{
+@@ -29,8 +38,18 @@ pub use request::{
  };
  pub use request_count::take_request_counts;
  pub use scope::{GRAPH, IC3, NestedApp, PRESENCE, SPACES, Scope};
@@ -14575,7 +15895,9 @@ index 483ddf39132765ff598774a5a266582a2dfda176..93bc464784d4fec9fa9698b59f005e78
 +#[cfg(not(target_arch = "wasm32"))]
 +pub use session::{Session, TabHold};
 +#[cfg(target_arch = "wasm32")]
-+pub use web::{Session, TabHold, bridge_url, ensure_crypto_provider, post, post_json};
++pub use web::{
++    Session, TabHold, bridge_url, ensure_crypto_provider, mirror_synced_at, post, post_json,
++};
  pub use token_plane::{CONSUMER_TENANT_ID, CONSUMERS_AUTHORITY, TokenPlane, TokenTransport};
  pub use trace::{RequestTrace, TraceSink};
 -pub use transport::{BoxFuture, CdpTransport, Diagnosis, OpenedTab, Transport};
@@ -15072,10 +16394,10 @@ index c550ac2227747b9366c3dc82b5999ead6618e60c..ad63fd23f8fa9b8cca8574a7ff734588
          .send()
 diff --git a/crates/session/src/web.rs b/crates/session/src/web.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..523a0f8f00bb6b6aadc3787a84a61d67d1340cce
+index 0000000000000000000000000000000000000000..62ca8b9dc295d3f646b896f301a5f917284c4413
 --- /dev/null
 +++ b/crates/session/src/web.rs
-@@ -0,0 +1,421 @@
+@@ -0,0 +1,544 @@
 +//! The browser (wasm32) `Session`: a thin client of a same-origin HTTP bridge.
 +//!
 +//! The native `Session` (`session.rs`) drives a signed-in Teams browser tab over CDP: it fetches
@@ -15092,6 +16414,8 @@ index 0000000000000000000000000000000000000000..523a0f8f00bb6b6aadc3787a84a61d67
 +//! backend.
 +
 +use std::sync::Arc;
++use std::sync::atomic::{AtomicI64, Ordering};
++use std::time::Duration;
 +
 +use futures_util::future::join_all;
 +use serde::Serialize;
@@ -15101,7 +16425,7 @@ index 0000000000000000000000000000000000000000..523a0f8f00bb6b6aadc3787a84a61d67
 +
 +use crate::app::App;
 +use crate::bridge_wire::{
-+    BridgeRequest, HEALTH_PATH, Health, REQUEST_PATH, SCRIPT_PATH, ScriptKind, ScriptRequest,
++    BridgeRequest, HEALTH_PATH, REQUEST_PATH, SCRIPT_PATH, ScriptKind, ScriptRequest,
 +    ScriptResult, WireFailure, WireResult, WireScope,
 +};
 +use crate::config::SessionConfig;
@@ -15113,6 +16437,20 @@ index 0000000000000000000000000000000000000000..523a0f8f00bb6b6aadc3787a84a61d67
 +use crate::trace::RequestTrace;
 +use crate::transport::Transport;
 +use crate::trusted_url::may_carry_credentials;
++
++/// A bridge exchange that has not answered after this long failed (the long-lived streams, the
++/// realtime events and the call events, are read elsewhere and never go through `exchange`).
++const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(60);
++/// The health check is tiny: a bridge that does not answer within this is as good as down.
++const HEALTH_TIMEOUT: Duration = Duration::from_secs(5);
++
++/// `mirrorSyncedAt` of the last health answer (unix seconds), 0 for none.
++static MIRROR_SYNCED_AT: AtomicI64 = AtomicI64::new(0);
++
++/// When the console's saved copy of the account was last synced, as the last health answer said.
++pub fn mirror_synced_at() -> Option<i64> {
++    Some(MIRROR_SYNCED_AT.load(Ordering::Relaxed)).filter(|seconds| *seconds > 0)
++}
 +
 +fn unavailable(what: &str) -> Error {
 +    Error::Cdp(format!("{what} is not available in the browser build"))
@@ -15251,7 +16589,9 @@ index 0000000000000000000000000000000000000000..523a0f8f00bb6b6aadc3787a84a61d67
 +    async fn run_script(&self, request: ScriptRequest) -> Result<Value> {
 +        let payload = serde_json::to_string(&request)
 +            .map_err(|error| Error::Cdp(format!("script request not encodable: {error}")))?;
-+        let answer: ScriptResult = post_json(SCRIPT_PATH, payload).await?;
++        // A script may be told to wait (`extra`) for a token or a page: allow for that on top.
++        let limit = EXCHANGE_TIMEOUT + Duration::from_millis(request.extra_ms);
++        let answer: ScriptResult = post_json_within(SCRIPT_PATH, payload, limit).await?;
 +        Ok(answer.value)
 +    }
 +
@@ -15389,10 +16729,26 @@ index 0000000000000000000000000000000000000000..523a0f8f00bb6b6aadc3787a84a61d67
 +    path: &str,
 +    payload: String,
 +) -> Result<T> {
++    post_json_within(path, payload, EXCHANGE_TIMEOUT).await
++}
++
++/// [`post_json`] with its own limit for the whole exchange.
++async fn post_json_within<T: DeserializeOwned + Send + 'static>(
++    path: &str,
++    payload: String,
++    limit: Duration,
++) -> Result<T> {
 +    let path = path.to_owned();
 +    let (reply, answer) = tokio::sync::oneshot::channel();
 +    wasm_bindgen_futures::spawn_local(async move {
-+        let _ = reply.send(exchange::<T>(&path, payload).await);
++        let answer = match crate::time::timeout(limit, exchange::<T>(&path, payload)).await {
++            Ok(answer) => answer,
++            Err(_) => Err(Error::Cdp(format!(
++                "bridge did not answer within {} s",
++                limit.as_secs()
++            ))),
++        };
++        let _ = reply.send(answer);
 +    });
 +    answer
 +        .await
@@ -15421,12 +16777,48 @@ index 0000000000000000000000000000000000000000..523a0f8f00bb6b6aadc3787a84a61d67
 +        .map_err(|error| error.to_string())
 +}
 +
-+/// A missing bridge fails fast: an unreachable one or one that answers a server error. A bridge
-+/// that answers 404 predates `/bridge/health` and is let through.
++/// What the bridge says about itself, read from `./bridge/health`. Only the fields the browser
++/// acts on; read from the JSON value so a newer or older bridge is never a parse failure.
++#[derive(Debug, PartialEq)]
++enum BridgeState {
++    /// Signed in and serving requests (or too old to say).
++    Ready,
++    /// Up, but with no Teams session: the reason it gives.
++    SignedOut(String),
++    /// Up, but says it cannot serve (`ok` false while signed in).
++    Down(String),
++}
++
++fn bridge_state(body: &Value) -> BridgeState {
++    let session = body.get("session").and_then(Value::as_str).unwrap_or("ready");
++    let signed_in = body
++        .get("signedIn")
++        .and_then(Value::as_bool)
++        .unwrap_or(session == "ready");
++    if !signed_in {
++        return BridgeState::SignedOut(session.to_owned());
++    }
++    match body.get("ok").and_then(Value::as_bool) {
++        Some(false) => BridgeState::Down(session.to_owned()),
++        _ => BridgeState::Ready,
++    }
++}
++
++/// A missing bridge fails fast: an unreachable one, one that answers a server error and one that
++/// does not answer in time. A bridge that answers 404 predates `/bridge/health` and is let
++/// through. One that is up but not signed in (or says it cannot serve) is a [`Error::LoginRequired`]
++/// (or a failure) the app shows as a read-only saved copy; it is never a reason to hold the page.
 +pub(crate) async fn probe_health() -> Result<()> {
 +    let (reply, answer) = tokio::sync::oneshot::channel();
 +    wasm_bindgen_futures::spawn_local(async move {
-+        let _ = reply.send(health().await);
++        let answer = match crate::time::timeout(HEALTH_TIMEOUT, health()).await {
++            Ok(answer) => answer,
++            Err(_) => Err(Error::Cdp(format!(
++                "bridge health did not answer within {} s",
++                HEALTH_TIMEOUT.as_secs()
++            ))),
++        };
++        let _ = reply.send(answer);
 +    });
 +    answer
 +        .await
@@ -15448,10 +16840,22 @@ index 0000000000000000000000000000000000000000..523a0f8f00bb6b6aadc3787a84a61d67
 +    if !status.is_success() {
 +        return Err(Error::Cdp(format!("bridge health answered HTTP {status}")));
 +    }
-+    // A reachable bridge that is not signed in still serves the app: requests then fail with the
-+    // session's own errors. Only a shape we cannot read is ignored.
-+    let _ = response.json::<Health>().await;
-+    Ok(())
++    // Only a shape we cannot read is ignored: the bridge then serves the app and requests fail
++    // with the session's own errors.
++    let Ok(body) = response.json::<Value>().await else {
++        return Ok(());
++    };
++    MIRROR_SYNCED_AT.store(
++        body.get("mirrorSyncedAt").and_then(Value::as_i64).unwrap_or(0),
++        Ordering::Relaxed,
++    );
++    match bridge_state(&body) {
++        BridgeState::Ready => Ok(()),
++        BridgeState::SignedOut(reason) => Err(Error::LoginRequired(format!(
++            "the server is not signed in to Teams ({reason})"
++        ))),
++        BridgeState::Down(reason) => Err(Error::Cdp(format!("bridge not serving ({reason})"))),
++    }
 +}
 +
 +async fn exchange<T: DeserializeOwned>(path: &str, payload: String) -> Result<T> {
@@ -15495,6 +16899,47 @@ index 0000000000000000000000000000000000000000..523a0f8f00bb6b6aadc3787a84a61d67
 +        status: 0,
 +        body: Value::String("refused: credentials only go to Microsoft hosts over https".into()),
 +        retry_after: None,
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use serde_json::json;
++
++    use super::{BridgeState, bridge_state};
++
++    #[test]
++    fn a_ready_bridge_serves_and_an_old_one_is_taken_as_ready() {
++        assert_eq!(
++            bridge_state(&json!({"ok": true, "protocol": 1, "session": "ready"})),
++            BridgeState::Ready
++        );
++        assert_eq!(bridge_state(&json!({"ok": true, "protocol": 1})), BridgeState::Ready);
++    }
++
++    #[test]
++    fn a_bridge_without_a_session_is_signed_out_not_down() {
++        assert_eq!(
++            bridge_state(&json!({"ok": true, "protocol": 1, "session": "login_required"})),
++            BridgeState::SignedOut("login_required".into())
++        );
++        // `signedIn` wins over the session text.
++        assert_eq!(
++            bridge_state(&json!({"ok": true, "session": "starting", "signedIn": true})),
++            BridgeState::Ready
++        );
++        assert_eq!(
++            bridge_state(&json!({"ok": true, "session": "ready", "signedIn": false})),
++            BridgeState::SignedOut("ready".into())
++        );
++    }
++
++    #[test]
++    fn a_signed_in_bridge_that_says_not_ok_is_down() {
++        assert_eq!(
++            bridge_state(&json!({"ok": false, "session": "ready"})),
++            BridgeState::Down("ready".into())
++        );
 +    }
 +}
 diff --git a/crates/store/Cargo.toml b/crates/store/Cargo.toml
@@ -15541,6 +16986,106 @@ index 67fa0d03a778d0700f910aeb934904d4754e545b..cdb171460a39c1f08f3aacf9e75904cb
 +
 +[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 +wasm-bindgen-test = "0.3"
+diff --git a/crates/store/examples/web_fixture.rs b/crates/store/examples/web_fixture.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..55c8f3d0e2716af80ffc76772c88e9156d02d9ab
+--- /dev/null
++++ b/crates/store/examples/web_fixture.rs
+@@ -0,0 +1,94 @@
++//! Writes a small home database for the browser smoke tests (`crates/web-app/dev/fake_bridge.py`
++//! serves it as the server snapshot): `cargo run -p store --example web_fixture -- OUT.sqlite3`.
++//! Journal mode DELETE and no pictures, like the real snapshot.
++use std::path::PathBuf;
++
++use chrono::{Duration, Utc};
++use store::{ChannelRecord, ChatRecord, MemberRecord, MessageRecord, Store, TeamRecord};
++
++fn main() {
++    let out: PathBuf = std::env::args_os()
++        .nth(1)
++        .expect("usage: web_fixture OUT.sqlite3")
++        .into();
++    let _ = std::fs::remove_file(&out);
++    {
++        let store = Store::open(&out).expect("open");
++        let now = Utc::now();
++        let people = [
++            "Ada Lovelace",
++            "Grace Hopper",
++            "Linus Torvalds",
++            "Margaret Hamilton",
++            "Alan Turing",
++            "Barbara Liskov",
++            "Dennis Ritchie",
++            "Edsger Dijkstra",
++        ];
++        let mut chats = Vec::new();
++        let mut messages = Vec::new();
++        for (index, name) in people.iter().enumerate() {
++            let id = format!("19:fixture-chat-{index}@thread.v2");
++            let at = now - Duration::minutes(7 + 53 * index as i64);
++            chats.push(ChatRecord {
++                id: id.clone(),
++                kind: if index % 3 == 2 { "group" } else { "oneOnOne" }.to_owned(),
++                title: if index % 3 == 2 { format!("{name} and friends") } else { String::new() },
++                member_summary: (*name).to_owned(),
++                last_message_at: Some(at),
++                preview_at: Some(at),
++                unread: index == 1,
++                members: vec![MemberRecord {
++                    user_id: Some(format!("8:orgid:fixture-user-{index}")),
++                    display_name: (*name).to_owned(),
++                }],
++                last_message_preview: Some(format!("Notes from the {name} review are in the doc")),
++                last_message_sender_id: Some(format!("8:orgid:fixture-user-{index}")),
++                last_message_sender_name: Some((*name).to_owned()),
++                ..ChatRecord::default()
++            });
++            for (n, text) in ["Morning!", "Did you see the new build?", "Notes from the review are in the doc"]
++                .iter()
++                .enumerate()
++            {
++                messages.push(MessageRecord {
++                    conversation_id: id.clone(),
++                    message_id: format!("{}", 1_700_000_000_000_i64 + (index * 10 + n) as i64),
++                    sender_id: Some(format!("8:orgid:fixture-user-{index}")),
++                    sender_name: Some((*name).to_owned()),
++                    created_at: at - Duration::minutes(3 - n as i64),
++                    body_html: format!("<p>{text}</p>"),
++                    attachments_json: "[]".into(),
++                    reactions_json: "[]".into(),
++                    mentions_json: "[]".into(),
++                    links_json: "[]".into(),
++                    ..MessageRecord::default()
++                });
++            }
++        }
++        store.upsert_chats(&chats).expect("chats");
++        store.upsert_messages(&messages).expect("messages");
++        store
++            .upsert_teams(&[TeamRecord { id: "fixture-team".into(), name: "Platform".into() }])
++            .expect("teams");
++        store
++            .upsert_channels(&[ChannelRecord {
++                id: "19:fixture-channel@thread.tacv2".into(),
++                team_id: "fixture-team".into(),
++                name: "General".into(),
++                membership_type: Some("standard".into()),
++                last_message_at: Some(now - Duration::hours(2)),
++                unread: false,
++            }])
++            .expect("channels");
++    }
++    let connection = rusqlite::Connection::open(&out).expect("reopen");
++    connection
++        .pragma_update(None, "journal_mode", "DELETE")
++        .expect("journal mode");
++    drop(connection);
++    for suffix in ["-wal", "-shm"] {
++        let _ = std::fs::remove_file(format!("{}{suffix}", out.display()));
++    }
++    println!("wrote {}", out.display());
++}
 diff --git a/crates/store/src/account.rs b/crates/store/src/account.rs
 index cd7cd769a2e9fbadaec135c6b600eed58957c441..8c00fd0cdb7ea921297a9c71ffb46000a9388bd0 100644
 --- a/crates/store/src/account.rs
@@ -15738,7 +17283,7 @@ index 0000000000000000000000000000000000000000..03fc930ce3c7759fea28540a07d4ba94
 +    }
 +}
 diff --git a/crates/store/src/lib.rs b/crates/store/src/lib.rs
-index 4c26b8e83f9ab08b24e848c0438c3fb612263e9a..d0d1b819d466e4eadd618cd8aa9c44cd1ce9dfdb 100644
+index 4c26b8e83f9ab08b24e848c0438c3fb612263e9a..fa4a1305a06fb297fdbabc895d51a95d59867170 100644
 --- a/crates/store/src/lib.rs
 +++ b/crates/store/src/lib.rs
 @@ -10,6 +10,7 @@ mod drafts;
@@ -15749,12 +17294,14 @@ index 4c26b8e83f9ab08b24e848c0438c3fb612263e9a..d0d1b819d466e4eadd618cd8aa9c44cd
  mod image_files;
  mod images;
  mod keyring_lock;
-@@ -29,6 +30,8 @@ mod sync_state;
+@@ -29,6 +30,10 @@ mod sync_state;
  mod teams;
  mod text;
  mod time;
 +#[cfg(target_arch = "wasm32")]
 +pub mod web_persist;
++#[cfg(target_arch = "wasm32")]
++pub mod web_seed;
  
  pub use calendar_accounts::{
      CALENDAR_ACCOUNTS_KEY, CalDavAccount, CalDavCalendarInfo, CalendarAccounts, CalendarProvider,
@@ -15976,5 +17523,217 @@ index 0000000000000000000000000000000000000000..83b98afbdcca1eeaf2faff4b7d0eae89
 +        let _ = web_time::Instant::now().elapsed();
 +        assert!(chrono::Utc::now().timestamp() > 1_700_000_000);
 +        let _ = chrono::Local::now().offset();
++    }
++}
+diff --git a/crates/store/src/web_seed.rs b/crates/store/src/web_seed.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c7def1ad032a0ee69edfaf80d4c14333f2a0fbcc
+--- /dev/null
++++ b/crates/store/src/web_seed.rs
+@@ -0,0 +1,206 @@
++//! Browser build: seeds the home database from a snapshot the server serves, so a first visit (or
++//! one after a long absence) shows the account's chats at once instead of after a full sync.
++//!
++//! The snapshot is the server's copy of the app's own database (no pictures). What only this
++//! browser knows, the drafts, the outbox with its attachments and the app's settings, is carried
++//! over from the copy it replaces. Call it before the app opens the database (the page does, right
++//! after restoring the saved images): a connection that is open keeps its old pages.
++
++use std::path::Path;
++
++use rusqlite::Connection;
++use sqlite_wasm_rs::utils::SQLITE3_HEADER;
++
++use crate::Store;
++use crate::error::{Error, Result};
++use crate::web_persist;
++
++/// Meta key: when (unix seconds) the snapshot the database was seeded from was taken.
++pub const SNAPSHOT_SYNCED_META: &str = "web.snapshot_synced_at";
++
++/// Tables only this browser fills: kept whole when a snapshot replaces the database.
++const LOCAL_TABLES: &[&str] = &["drafts", "outbox", "attachment_images"];
++
++/// How the database was seeded.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Seeded {
++    /// There was no database: the snapshot is it.
++    Fresh,
++    /// The snapshot replaced an older database, whose local-only rows were carried over.
++    Merged,
++}
++
++fn persist(error: impl std::fmt::Display) -> Error {
++    Error::Persist(error.to_string())
++}
++
++/// Replaces the database called `name` by `snapshot` (taken at `synced_at`, unix seconds).
++///
++/// On any failure, the database is what it was before: the previous copy comes back (or the name
++/// is empty again), so a bad or too-new snapshot never costs the app its data.
++pub fn seed_database(name: &str, snapshot: &[u8], synced_at: i64) -> Result<Seeded> {
++    if !snapshot.starts_with(SQLITE3_HEADER.as_bytes()) {
++        return Err(persist("the snapshot is not a SQLite database"));
++    }
++    let previous = if web_persist::database_exists(name) {
++        Some(web_persist::export_database(name)?)
++    } else {
++        None
++    };
++    web_persist::import_database(name, snapshot)?;
++    let outcome = carry_over(name, previous.as_deref(), synced_at).and_then(|seeded| {
++        // The app's own open: runs the migrations, so a snapshot it cannot use fails here.
++        Store::open(Path::new(name))?;
++        Ok(seeded)
++    });
++    if outcome.is_err() {
++        match &previous {
++            Some(bytes) => {
++                let _ = web_persist::import_database(name, bytes);
++            }
++            None => web_persist::remove_database(name),
++        }
++    }
++    outcome
++}
++
++fn carry_over(name: &str, previous: Option<&[u8]>, synced_at: i64) -> Result<Seeded> {
++    let connection = Connection::open(name)?;
++    let seeded = match previous {
++        Some(bytes) => {
++            copy_local_rows(&connection, name, bytes)?;
++            Seeded::Merged
++        }
++        None => Seeded::Fresh,
++    };
++    connection.execute(
++        "INSERT INTO meta (key, value) VALUES (?1, ?2) \
++         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
++        rusqlite::params![SNAPSHOT_SYNCED_META, synced_at.to_string()],
++    )?;
++    Ok(seeded)
++}
++
++/// Copies the local-only tables and the app's settings from `previous` into `main`.
++fn copy_local_rows(connection: &Connection, name: &str, previous: &[u8]) -> Result<()> {
++    let local_name = format!("{name}.local");
++    web_persist::import_database(&local_name, previous)?;
++    let copied = (|| -> Result<()> {
++        connection.execute("ATTACH DATABASE ?1 AS local", [&local_name])?;
++        let copied = copy_attached(connection);
++        // Detached even after a failure: the temporary image is removed next.
++        connection.execute_batch("DETACH DATABASE local")?;
++        copied
++    })();
++    web_persist::remove_database(&local_name);
++    copied
++}
++
++fn copy_attached(connection: &Connection) -> Result<()> {
++    connection.execute_batch("BEGIN")?;
++    let result = (|| -> Result<()> {
++        for table in LOCAL_TABLES {
++            // Only the columns both copies have: the snapshot may be a schema version ahead.
++            let local = columns(connection, "local", table)?;
++            let columns: Vec<String> = columns(connection, "main", table)?
++                .into_iter()
++                .filter(|column| local.contains(column))
++                .map(|column| format!("\"{column}\""))
++                .collect();
++            if columns.is_empty() {
++                continue;
++            }
++            let list = columns.join(", ");
++            connection.execute_batch(&format!(
++                "DELETE FROM main.{table}; \
++                 INSERT INTO main.{table} ({list}) SELECT {list} FROM local.{table};"
++            ))?;
++        }
++        let settings: Vec<(String, String)> = {
++            let mut statement = connection.prepare("SELECT key, value FROM local.meta")?;
++            statement
++                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
++                .collect::<std::result::Result<_, _>>()?
++        };
++        for (key, value) in settings.into_iter().filter(|(key, _)| crate::app_settings::is_app_setting(key)) {
++            connection.execute(
++                "INSERT INTO main.meta (key, value) VALUES (?1, ?2) \
++                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
++                [key, value],
++            )?;
++        }
++        Ok(())
++    })();
++    match result {
++        Ok(()) => connection.execute_batch("COMMIT")?,
++        Err(error) => {
++            let _ = connection.execute_batch("ROLLBACK");
++            return Err(error);
++        }
++    }
++    Ok(())
++}
++
++fn columns(connection: &Connection, schema: &str, table: &str) -> Result<Vec<String>> {
++    let mut statement = connection.prepare(&format!("PRAGMA {schema}.table_info({table})"))?;
++    let names = statement
++        .query_map([], |row| row.get::<_, String>(1))?
++        .collect::<std::result::Result<_, _>>()?;
++    Ok(names)
++}
++
++#[cfg(test)]
++mod tests {
++    use std::path::Path;
++
++    use wasm_bindgen_test::wasm_bindgen_test;
++
++    use super::{SNAPSHOT_SYNCED_META, Seeded, seed_database};
++    use crate::Store;
++
++    fn snapshot(name: &str, key: &str) -> Vec<u8> {
++        let store = Store::open(Path::new(name)).unwrap();
++        store.set_meta("marker", key).unwrap();
++        let bytes = store.export_bytes().unwrap();
++        drop(store);
++        crate::web_persist::remove_database(name);
++        bytes
++    }
++
++    #[wasm_bindgen_test]
++    fn a_missing_database_becomes_the_snapshot() {
++        let bytes = snapshot("/seed/source-a.sqlite3", "server");
++        let seeded = seed_database("/seed/a.sqlite3", &bytes, 1_700_000_000).unwrap();
++        assert_eq!(seeded, Seeded::Fresh);
++        let store = Store::open(Path::new("/seed/a.sqlite3")).unwrap();
++        assert_eq!(store.meta("marker").unwrap().as_deref(), Some("server"));
++        assert_eq!(
++            store.meta(SNAPSHOT_SYNCED_META).unwrap().as_deref(),
++            Some("1700000000")
++        );
++    }
++
++    #[wasm_bindgen_test]
++    fn replacing_a_database_keeps_its_settings_and_drops_its_cache() {
++        let bytes = snapshot("/seed/source-b.sqlite3", "server");
++        let local = Store::open(Path::new("/seed/b.sqlite3")).unwrap();
++        local.set_meta("marker", "old cache").unwrap();
++        local.set_meta("color_scheme", "dark").unwrap();
++        drop(local);
++        let seeded = seed_database("/seed/b.sqlite3", &bytes, 1_700_000_001).unwrap();
++        assert_eq!(seeded, Seeded::Merged);
++        let store = Store::open(Path::new("/seed/b.sqlite3")).unwrap();
++        assert_eq!(store.meta("marker").unwrap().as_deref(), Some("server"));
++        assert_eq!(store.meta("color_scheme").unwrap().as_deref(), Some("dark"));
++    }
++
++    #[wasm_bindgen_test]
++    fn a_bad_snapshot_leaves_the_database_alone() {
++        let local = Store::open(Path::new("/seed/c.sqlite3")).unwrap();
++        local.set_meta("marker", "mine").unwrap();
++        drop(local);
++        assert!(seed_database("/seed/c.sqlite3", b"not sqlite", 1).is_err());
++        let store = Store::open(Path::new("/seed/c.sqlite3")).unwrap();
++        assert_eq!(store.meta("marker").unwrap().as_deref(), Some("mine"));
 +    }
 +}
