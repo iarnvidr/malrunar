@@ -39,7 +39,8 @@ ARG WASM_BINDGEN_SHA256
 ARG LIBWEBRTC_SHA256
 # Compilers and the development headers the call stack and the GPUI crates probe at build time (the list is the
 # one of upstream's own Linux CI: clang, mold, glib, fontconfig, alsa, pulse, va, xkbcommon, X11, wayland,
-# pipewire), plus git/unzip/brotli for this recipe, cmake/make/gcc for aws-lc and sqlite, llvm for llvm-ar (the
+# pipewire), libsqlite3 (the backend's mirror and history databases link the system library, which desktop-base
+# provides at run time: the smoke test checks with ldd), plus git/unzip/brotli for this recipe, cmake/make/gcc for aws-lc and sqlite, llvm for llvm-ar (the
 # wasm32 build of sqlite) and python3 for the licence listing.
 RUN --mount=type=bind,source=scripts,target=/scripts \
     . /scripts/apt-snapshot.sh; \
@@ -50,7 +51,7 @@ RUN --mount=type=bind,source=scripts,target=/scripts \
         clang llvm mold libclang-dev \
         libglib2.0-dev libfontconfig-dev libasound2-dev libpulse-dev libva-dev \
         libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libxcb1-dev libxext-dev libxfixes-dev \
-        libxdamage-dev libxrandr-dev libxcomposite-dev libwayland-dev libpipewire-0.3-dev; \
+        libxdamage-dev libxrandr-dev libxcomposite-dev libwayland-dev libpipewire-0.3-dev libsqlite3-dev; \
     malrunar_snapshot_disable
 # Rust from the official installers (no rustup, no network at build time after this layer), the wasm32 standard
 # library, wasm-bindgen's command line tool, and the WebRTC library the call engine links.
@@ -114,8 +115,10 @@ RUN --mount=type=cache,target=/cargo/registry \
     cargo --version; rustc --version; clang --version | head -n 1; \
     cargo fetch --locked
 
-# The browser bundle. Upstream's own script (crates/web-app/build.sh): `release-wasm` profile, wasm-bindgen, gzip
-# and brotli copies of the module. Its target directory is deleted at the end of the step: the native build below
+# The browser bundle. Upstream's own script (crates/web-app/build.sh): `release-wasm` profile, wasm-bindgen, the
+# page named by a hash of the module and its glue (`web_app.js?v=<hash>`, `web_app_bg.wasm?v=<hash>`), gzip
+# and brotli copies of the module. The step asserts that the hash in index.html is the one of the files shipped
+# and that both copies decompress to the shipped module. Its target directory is deleted at the end of the step: the native build below
 # is a separate step so that two release builds are never on the disk (or running) at once.
 FROM source AS web
 RUN --mount=type=cache,target=/cargo/registry \
@@ -131,7 +134,15 @@ RUN --mount=type=cache,target=/cargo/registry \
     for f in index.html web_app.js web_app_bg.wasm web_app_bg.wasm.br web_app_bg.wasm.gz NotoColorEmoji.ttf; do \
         test -s "/out/opt/malrunar/rusty-teams/web/$f"; \
     done; \
-    ls -lR /out/opt/malrunar/rusty-teams/web
+    web=/out/opt/malrunar/rusty-teams/web; \
+    if grep -q '__BUNDLE_V__' "$web/index.html"; then echo 'index.html still holds the version placeholder'; exit 1; fi; \
+    version="$(cat "$web/web_app_bg.wasm" "$web/web_app.js" | sha256sum | cut -c1-12)"; \
+    [ "$(grep -o "web_app.js?v=[0-9a-f]*" "$web/index.html" | sort -u)" = "web_app.js?v=$version" ]; \
+    [ "$(grep -o "web_app_bg.wasm?v=[0-9a-f]*" "$web/index.html" | sort -u)" = "web_app_bg.wasm?v=$version" ]; \
+    brotli -d -c "$web/web_app_bg.wasm.br" | cmp - "$web/web_app_bg.wasm"; \
+    gzip -d -c "$web/web_app_bg.wasm.gz" | cmp - "$web/web_app_bg.wasm"; \
+    echo "bundle version $version"; \
+    ls -lR "$web"
 
 # The native backend (headless, with the call engine), linked with the system's shared libraries.
 FROM web AS backend
