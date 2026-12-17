@@ -515,7 +515,10 @@ class MboxScanner:
                     if mid in state.messages:
                         stats["duplicates"] += 1
                     state.messages[mid] = ref
-            state.size, state.mtime_ns = st.st_size, st.st_mtime_ns
+            if stats["notReady"]:
+                state.size, state.mtime_ns = -1, -1     # an unfinished message at the end: look again at the next scan
+            else:
+                state.size, state.mtime_ns = st.st_size, st.st_mtime_ns
         return self._result(state, stats)
 
     @staticmethod

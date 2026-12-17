@@ -211,7 +211,11 @@ class MailTools:
         return db
 
     def _fresh(self, db):
-        return freshness(_float(_meta(db, "last_ok")), self.stale_after)
+        stamp = _float(_meta(db, "last_ok"))
+        if stamp is None:       # a file that no pass has finished yet: the newest folder listing is the best evidence
+            row = db.execute("SELECT MAX(listed_at) FROM folders").fetchone()
+            stamp = row[0] if row else None
+        return freshness(stamp, self.stale_after)
 
     def list_folders(self, args):
         db = self._open()
@@ -351,8 +355,7 @@ class MailTools:
                 params.append(cal)
             text = _text_arg(args, "query")
             if text:
-                where.append("(subject LIKE ?1 ESCAPE '\\' OR json_extract(data,'$.location') LIKE ?1 ESCAPE '\\' OR json_extract(data,'$.bodyPreview') LIKE ?1 ESCAPE '\\')"
-                             .replace("?1", "?"))
+                where.append("(subject LIKE ? ESCAPE '\\' OR json_extract(data,'$.location') LIKE ? ESCAPE '\\' OR json_extract(data,'$.bodyPreview') LIKE ? ESCAPE '\\')")
                 params += [like_pattern(text)] * 3
             limit = _limit(args.get("limit"), 100)
             rows = db.execute("SELECT data FROM events WHERE " + " AND ".join(where) + " ORDER BY start, key LIMIT ?", params + [limit]).fetchall()
@@ -483,8 +486,9 @@ class TeamsTools:
                 messages.append({"id": r["message_id"], "from": r["sender_name"], "fromId": r["sender_id"], "at": iso(r["created_at"] / 1000),
                                  "editedAt": iso(r["edited_at"] / 1000) if r["edited_at"] else None, "deleted": bool(r["deleted"]),
                                  "text": html_text(r["body_html"]), "attachments": attachments})
-            known = self._run(db, "SELECT 1 FROM chats WHERE id=? UNION ALL SELECT 1 FROM channels WHERE id=?" if "channels" in tables_of(db)
-                              else "SELECT 1 FROM chats WHERE id=? AND ?=?", [conv, conv] if "channels" in tables_of(db) else [conv, conv, conv])
+            known = self._run(db, "SELECT 1 FROM chats WHERE id=?", [conv])
+            if not known and "channels" in tables_of(db):
+                known = self._run(db, "SELECT 1 FROM channels WHERE id=?", [conv])
             if not messages and not known:
                 raise ToolError("no such conversation in the Teams cache")
             return {**self._fresh(db), "conversationId": conv, "order": "newest first", "messages": messages}
@@ -695,9 +699,7 @@ def make_http_app(server, path="/mcp", token=None):
         return await handler(request)
 
     async def post(request):
-        body = await request.content.read(MAX_REQUEST_BYTES + 1)
-        if len(body) > MAX_REQUEST_BYTES:
-            return web.Response(status=413, text="too large")
+        body = await request.read()      # raises 413 above client_max_size
         try:
             payload = json.loads(body)
         except ValueError:
