@@ -1,0 +1,1223 @@
+diff --git a/crates/web-app/Cargo.toml b/crates/web-app/Cargo.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..7d80089c6bec93624b0923d9213bc64e47ffc3cf
+--- /dev/null
++++ b/crates/web-app/Cargo.toml
+@@ -0,0 +1,14 @@
++[package]
++name = "web-app"
++edition.workspace = true
++version.workspace = true
++license.workspace = true
++publish.workspace = true
++
++[lib]
++crate-type = ["cdylib", "rlib"]
++
++[target.'cfg(target_arch = "wasm32")'.dependencies]
++app.workspace = true
++wasm-bindgen = "=0.2.129"
++js-sys = "0.3"
+diff --git a/crates/web-app/build.sh b/crates/web-app/build.sh
+new file mode 100755
+index 0000000000000000000000000000000000000000..8ebaf272c181407c2d7f66d815bb7abb0319f587
+--- /dev/null
++++ b/crates/web-app/build.sh
+@@ -0,0 +1,37 @@
++#!/bin/sh
++set -eu
++cd "$(dirname "$0")/../.."
++# wasm_thread (via gpui-pre-web default feature) uses a nightly feature gate; stable accepts it for that crate only
++export RUSTC_BOOTSTRAP=wasm_thread
++# The final link needs a real ar on macOS, or sqlite links empty.
++if [ "$(uname)" = "Darwin" ] && [ -z "${AR_wasm32_unknown_unknown:-}" ]; then
++  AR_wasm32_unknown_unknown="$(find "$(rustc --print sysroot)" -name llvm-ar -type f | head -n 1)"
++  export AR_wasm32_unknown_unknown
++fi
++# `release-wasm` (see the workspace Cargo.toml) is the size-leaning profile; PROFILE=release builds
++# the faster native-like one.
++profile="${PROFILE:-release-wasm}"
++cargo build -p web-app --target wasm32-unknown-unknown --profile "$profile"
++out=crates/web-app/dist
++rm -rf "$out"
++mkdir -p "$out"
++wasm-bindgen --target web --out-dir "$out" target/wasm32-unknown-unknown/$profile/web_app.wasm
++# The colour emoji face is fetched by the page after start (same origin, next to the bundle).
++cp crates/app/assets/fonts/NotoColorEmoji.ttf "$out/"
++wasm="$out/web_app_bg.wasm"
++# WASM_OPT=1 runs Binaryen. Off by default: it takes 4.5 MB off the raw file (33.9 -> 29.3 MB) but
++# the brotli transfer grows (7.38 -> 7.78 MB). Only the features the module uses are enabled:
++# `--all-features` also turns on compact imports, which browsers reject.
++if [ "${WASM_OPT:-0}" = 1 ] && command -v wasm-opt >/dev/null 2>&1; then
++  wasm-opt -Oz --enable-bulk-memory --enable-sign-ext --enable-mutable-globals \
++    --enable-nontrapping-float-to-int --enable-multivalue --enable-reference-types --enable-threads \
++    "$wasm" -o "$wasm.opt"
++  mv "$wasm.opt" "$wasm"
++fi
++# The page names the bundle by a hash in the query of its own imports (`web_app.js?v=...`), so a
++# browser or proxy holding a stale web_app.js / .wasm next to a new index.html cannot mix them.
++version="$(cat "$wasm" "$out/web_app.js" | (sha256sum 2>/dev/null || shasum -a 256) | cut -c1-12)"
++sed "s/__BUNDLE_V__/$version/g" crates/web-app/index.html > "$out/index.html"
++gzip -9 -k -f "$wasm"
++brotli -q 11 -k -f "$wasm"
++ls -l "$wasm" "$wasm.gz" "$wasm.br"
+diff --git a/crates/web-app/dev/embed_test.html b/crates/web-app/dev/embed_test.html
+new file mode 100644
+index 0000000000000000000000000000000000000000..3518938e8d9ef16330b481505d733b0cbe81a7d5
+--- /dev/null
++++ b/crates/web-app/dev/embed_test.html
+@@ -0,0 +1,22 @@
++<!doctype html>
++<meta charset="utf-8"><title>host page</title>
++<style>html,body{margin:0;height:100%}iframe{border:0;width:100%;height:100%}</style>
++<iframe id="app"></iframe>
++<script>
++// ?s=URL sets the app page (default ./index.html?fresh); ?hidden=SECONDS keeps the frame display:none
++// for that long first (the console shows Rusty Teams only when its tab is chosen).
++{
++  const q = new URLSearchParams(location.search), frame = document.getElementById('app');
++  frame.src = q.get('s') || './index.html?fresh';
++  const hidden = Number(q.get('hidden') || 0);
++  if (hidden) { frame.style.display = 'none'; setTimeout(() => { frame.style.display = ''; }, hidden * 1000); }
++}
++// Host-page example and test: waits for the app's ready message, then asks for the calendar.
++window.__log = [];
++addEventListener('message', event => {
++  if (event.origin !== location.origin) return;
++  window.__log.push(event.data);
++  if (event.data?.type === 'rusty-teams-ready')
++    setTimeout(() => document.getElementById('app').contentWindow.postMessage({ type: 'rusty-teams-view', view: 'calendar' }, location.origin), 70000);
++});
++</script>
+diff --git a/crates/web-app/dev/fake_bridge.py b/crates/web-app/dev/fake_bridge.py
+new file mode 100755
+index 0000000000000000000000000000000000000000..6f7e6a5e13b3c62cd80a96f7cc17df730b23a38f
+--- /dev/null
++++ b/crates/web-app/dev/fake_bridge.py
+@@ -0,0 +1,197 @@
++#!/usr/bin/env python3
++"""Local fake bridge for smoke tests only: serves dist/ and stands in for the console's /bridge/*.
++
++usage: fake_bridge.py [PORT] [--health MODE] [--snapshot WHICH] [--slow SECONDS] [--log]
++
++  --health ready       (default) signed in: {"ok":true,"protocol":1,"session":"ready","signedIn":true,...}
++  --health signed-out  up, but no Teams session: signedIn false, session "login_required"
++  --health down        the backend is down: HTTP 503 on health and on every /bridge request
++                       (the snapshot endpoints still answer: the console serves them without the backend)
++  --health absent      an old bridge: /bridge/health is 404
++  --snapshot fixture   (default) serve fixture.sqlite3 (made by `cargo run -p store --example
++                       web_fixture -- crates/web-app/dev/fixture.sqlite3`)
++  --snapshot none      the snapshot endpoints answer 404
++  --snapshot PATH      serve that sqlite file
++  --slow SECONDS       delay every POST /bridge/request by this long, to watch the page load while
++                       the bridge is slow (a request that is still waiting after a minute fails)
++  --log                print every /bridge request to stderr
++
++The modes can be changed while it runs: GET /__set?health=down&slow=3&snapshot=none answers the
++state it now has. POST /bridge/request answers 503 (nothing upstream is ever called); POST
++/bridge/call/command answers "Ok"; GET /bridge/call/events is an empty Server-Sent Events stream.
++Everything else is a static file from ../dist. Binds 127.0.0.1 on the first free port above 28500
++(or PORT). No real network, no accounts.
++"""
++import argparse
++import functools
++import gzip
++import hashlib
++import http.server
++import json
++import pathlib
++import shutil
++import socket
++import subprocess
++import sys
++import time
++import urllib.parse
++
++HERE = pathlib.Path(__file__).resolve().parent
++DIST = HERE.parent / "dist"
++FIXTURE = HERE / "fixture.sqlite3"
++
++STATE = {"health": "ready", "snapshot": "fixture", "slow": 0.0, "log": False}
++_ENCODED = {}
++
++
++def snapshot_path():
++    which = STATE["snapshot"]
++    if which == "none":
++        return None
++    path = FIXTURE if which == "fixture" else pathlib.Path(which)
++    return path if path.is_file() else None
++
++
++def snapshot_body(path):
++    """(raw bytes, encoded bytes, Content-Encoding): brotli when the CLI is there, else gzip."""
++    raw = path.read_bytes()
++    key = (str(path), hashlib.sha1(raw).hexdigest())
++    if key not in _ENCODED:
++        if shutil.which("brotli"):
++            packed = subprocess.run(["brotli", "-q", "5", "-c"], input=raw, capture_output=True, check=True).stdout
++            _ENCODED[key] = (packed, "br")
++        else:
++            _ENCODED[key] = (gzip.compress(raw), "gzip")
++    packed, encoding = _ENCODED[key]
++    return raw, packed, encoding
++
++
++class Handler(http.server.SimpleHTTPRequestHandler):
++    extensions_map = {**http.server.SimpleHTTPRequestHandler.extensions_map, ".wasm": "application/wasm", ".js": "text/javascript"}
++
++    def log_message(self, fmt, *args):
++        if STATE["log"]:
++            sys.stderr.write("%s %s\n" % (time.strftime("%H:%M:%S"), fmt % args))
++
++    def _json(self, payload, status=200):
++        data = json.dumps(payload).encode()
++        self.send_response(status)
++        self.send_header("Content-Type", "application/json")
++        self.send_header("Content-Length", str(len(data)))
++        self.end_headers()
++        self.wfile.write(data)
++
++    def _health(self):
++        mode = STATE["health"]
++        synced = None
++        if snapshot_path():
++            synced = int(snapshot_path().stat().st_mtime)
++        if mode == "absent":
++            return self.send_error(404)
++        if mode == "down":
++            return self._json({"error": {"kind": "cdp", "message": "backend is down"}}, 503)
++        signed_in = mode == "ready"
++        self._json({
++            "ok": True,
++            "protocol": 1,
++            "session": "ready" if signed_in else "login_required",
++            "signedIn": signed_in,
++            "calls": signed_in,
++            "mirrorSyncedAt": synced,
++        })
++
++    def _snapshot(self, meta):
++        path = snapshot_path()
++        if path is None:
++            return self.send_error(404)
++        raw, packed, encoding = snapshot_body(path)
++        etag = '"%s"' % hashlib.sha1(raw).hexdigest()[:16]
++        if meta:
++            return self._json({"etag": etag, "schemaVersion": 38, "syncedAt": int(path.stat().st_mtime), "bytes": len(raw)})
++        self.send_response(200)
++        self.send_header("Content-Type", "application/vnd.sqlite3")
++        self.send_header("Content-Encoding", encoding)
++        self.send_header("ETag", etag)
++        self.send_header("Content-Length", str(len(packed)))
++        self.end_headers()
++        self.wfile.write(packed)
++
++    def do_POST(self):
++        length = int(self.headers.get("Content-Length") or 0)
++        body = self.rfile.read(length)
++        path = self.path.split("?")[0]
++        if STATE["log"] and path == "/bridge/request":
++            try:
++                request = json.loads(body)
++                request = request.get("request", request)
++                sys.stderr.write("   upstream: %s %s\n" % (request.get("method"), request.get("url")))
++            except ValueError:
++                pass
++        if path == "/bridge/request":
++            if STATE["health"] == "down":
++                return self._json({"error": {"kind": "cdp", "message": "backend is down"}}, 503)
++            time.sleep(STATE["slow"])
++            self._json({"status": 503, "body": "", "retryAfter": None})
++        elif path.startswith("/bridge/call/"):
++            self._json("Ok")
++        else:
++            self.send_error(404)
++
++    def do_GET(self):
++        path, _, query = self.path.partition("?")
++        if path == "/__set":
++            for key, values in urllib.parse.parse_qs(query).items():
++                if key == "slow":
++                    STATE["slow"] = float(values[0])
++                elif key in ("health", "snapshot"):
++                    STATE[key] = values[0]
++            return self._json(STATE)
++        if path == "/bridge/health":
++            return self._health()
++        if path == "/bridge/snapshot/meta":
++            return self._snapshot(True)
++        if path == "/bridge/snapshot":
++            return self._snapshot(False)
++        if path == "/bridge/call/events":
++            self.send_response(200)
++            self.send_header("Content-Type", "text/event-stream")
++            self.send_header("Cache-Control", "no-cache")
++            self.end_headers()
++            try:
++                while True:
++                    self.wfile.write(b": keep-alive\n\n")
++                    self.wfile.flush()
++                    time.sleep(5)
++            except (BrokenPipeError, ConnectionResetError):
++                pass
++            return
++        super().do_GET()
++
++
++def free_port(start=28501):
++    for port in range(start, start + 200):
++        with socket.socket() as probe:
++            if probe.connect_ex(("127.0.0.1", port)) != 0:
++                return port
++    raise SystemExit("no free port")
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    parser.add_argument("port", nargs="?", type=int)
++    parser.add_argument("--health", choices=["ready", "signed-out", "down", "absent"], default="ready")
++    parser.add_argument("--snapshot", default="fixture", help="fixture, none or a path to a sqlite file")
++    parser.add_argument("--slow", type=float, default=0.0)
++    parser.add_argument("--log", action="store_true")
++    args = parser.parse_args()
++    STATE.update(health=args.health, snapshot=args.snapshot, slow=args.slow, log=args.log)
++    port = args.port or free_port()
++    handler = functools.partial(Handler, directory=str(DIST))
++    server = http.server.ThreadingHTTPServer(("127.0.0.1", port), handler)
++    server.daemon_threads = True
++    print(f"fake bridge on http://127.0.0.1:{port}/ ({STATE['health']}, snapshot {STATE['snapshot']}, slow {STATE['slow']} s)", flush=True)
++    server.serve_forever()
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/crates/web-app/dev/gen_icons.py b/crates/web-app/dev/gen_icons.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..610327e3df63d9687c7761f4a4dc5f3d25c46587
+--- /dev/null
++++ b/crates/web-app/dev/gen_icons.py
+@@ -0,0 +1,45 @@
++#!/usr/bin/env python3
++"""Regenerates crates/app-base/src/web_icons.rs: the Lucide icons the browser build embeds.
++
++Scans the workspace and vendored gpui-component for `IconName::X` and "icons/x.svg" uses, adds the
++component defaults, and drops icons AppAssets already serves from its Material symbols.
++Run from the repository root: python3 crates/web-app/dev/gen_icons.py
++"""
++import glob, os, re, sys
++
++kit = sorted(glob.glob(os.path.expanduser("~/.cargo/registry/src/*/gpui-kit-assets-0.7.1")))[0]
++catalog = {}
++for f in os.listdir(f"{kit}/assets/icons"):
++    if f.endswith(".svg"):
++        stem = f[:-4]
++        variant = "".join(p[0].upper() + p[1:].lower() for p in re.split(r"[-_.]", stem) if p)
++        catalog[variant] = f"icons/{stem}.svg"
++by_path = {p: v for v, p in catalog.items()}
++used = set()
++for root in ("crates", "vendor/gpui-component/src"):
++    for path in glob.glob(f"{root}/**/*.rs", recursive=True):
++        if "/web-app/" in path:
++            continue
++        text = open(path).read()
++        used.update(re.findall(r"IconName::([A-Za-z0-9]+)", text))
++        for p in re.findall(r"icons/[A-Za-z0-9_.-]+\.svg", text):
++            if p in by_path:
++                used.add(by_path[p])
++for line in open(f"{kit}/default-icons.txt"):
++    if line.strip():
++        used.add(by_path[line.strip()])
++src = open("crates/app-base/src/assets.rs").read()
++mapped = set(re.findall(r'"(icons/[^"]+\.svg)",?\s*"symbols/', src))
++missing = sorted(u for u in used if u not in catalog)
++if missing:
++    print("not in catalog (ignored):", missing, file=sys.stderr)
++chosen = sorted(v for v in used if v in catalog and catalog[v] not in mapped)
++out = ["// @generated by crates/web-app/dev/gen_icons.py. Do not edit by hand.",
++       "//! The Lucide icons the browser build embeds. The toolkit's own wasm source downloads icons from a",
++       "//! CDN, which the page may not reach, so every icon the app uses is compiled in instead.",
++       "",
++       "gpui_kit::assets::icon_assets!(pub WebIcons, ["]
++out += [f"    {v}," for v in chosen]
++out.append("]);")
++open("crates/app-base/src/web_icons.rs", "w").write("\n".join(out) + "\n")
++print(len(chosen), "icons")
+diff --git a/crates/web-app/dev/real_proxy.py b/crates/web-app/dev/real_proxy.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..36ec580c16da35068551f09d558bc4de60e20990
+--- /dev/null
++++ b/crates/web-app/dev/real_proxy.py
+@@ -0,0 +1,339 @@
++#!/usr/bin/env python3
++"""Local stand-in for the console's /rteams/ route, against the REAL backend (read-only dev tool).
++
++usage: real_proxy.py [PORT] --ssh USER@HOST --container NAME [--dist DIR] [--log]
++
++Serves ../dist under /rteams/ like console/rteams.py (same file list, brotli/gzip siblings,
++no-cache) and proxies /rteams/bridge/<tail> through the same allow-list. The request is carried
++by one long-lived `ssh HOST docker exec -i CONTAINER python3 -I -c RELAY` channel; the relay runs
++inside the container, reads the backend token from the supervisor config there and adds the
++X-Bridge-Token header itself, so the token never reaches this machine, a file or a command line.
++Nothing is published on the host; closing this process (or the channel) ends the relay, which
++closes its connections to the backend. By default (--no-guard turns it off) a request that could
++change something is answered here and never forwarded: wire requests other than GET (except three
++known reads sent as POST), call commands, scripts, real-time activity/resend. --log prints a trace
++of statuses, timings and event names, never URLs with ids or any content.
++"""
++import argparse, base64, http.server, json, os, pathlib, re, signal, socketserver, subprocess, sys, tempfile, threading, time
++
++HERE = pathlib.Path(__file__).resolve().parent
++DIST = HERE.parent / "dist"
++ID = r"[A-Za-z0-9_-][A-Za-z0-9._-]*"
++JSON_, STREAM = "json", "stream"
++ROUTES = [("GET", r"health", JSON_), ("POST", r"request", JSON_), ("POST", r"script", JSON_), ("POST", r"realtime/open", JSON_),
++          ("GET", rf"realtime/{ID}/events", STREAM), ("POST", rf"realtime/{ID}/(?:activity|resend|stop)", JSON_),
++          ("POST", r"call/command", JSON_), ("GET", r"call/events", STREAM)]
++BUNDLE = {"embed_test.html": "text/html; charset=utf-8", "index.html": "text/html; charset=utf-8", "web_app.js": "text/javascript", "web_app_bg.wasm": "application/wasm", "NotoColorEmoji.ttf": "font/ttf"}
++MAX_JSON, MAX_SCRIPT = 1024 * 1024, 30 * 1024 * 1024
++
++# Runs in the container, once: reads one JSON request per line from stdin, answers on stdout with
++# JSON lines {"id", "head"|"b"|"err"|"end"}; {"id","cancel"} closes a request (a stream whose browser left).
++RELAY = r"""
++import sys, json, glob, re, base64, http.client, threading, os
++token = ""
++for p in glob.glob("/dev/shm/rk-supervisor/*.conf"):
++    t = open(p, errors="replace").read()
++    if "[program:rteams-backend]" in t:
++        sec = t.split("[program:rteams-backend]", 1)[1].split("\n[", 1)[0]
++        m = re.search(r'WEB_BACKEND_TOKEN="([0-9a-f]{24,})"', sec)
++        if m: token = m.group(1)
++lock = threading.Lock(); conns = {}
++def send(o):
++    with lock:
++        sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
++def serve(req):
++    i = req["id"]
++    try:
++        if not token: send({"id": i, "head": {"status": 503}, "err": "no token"}); return
++        headers = {"X-Bridge-Token": token, "Accept": req["accept"]}
++        body = base64.b64decode(req["body"]) if req.get("body") is not None else None
++        if body is not None: headers["Content-Type"] = "application/json"
++        if req.get("last_event_id"): headers["Last-Event-ID"] = req["last_event_id"]
++        c = http.client.HTTPConnection("127.0.0.1", 18395, timeout=120 if not req["stream"] else 30)
++        conns[i] = c
++        c.request(req["method"], req["path"], body=body, headers=headers)
++        r = c.getresponse()
++        send({"id": i, "head": {"status": r.status, "type": r.getheader("Content-Type"), "cache": r.getheader("Cache-Control")}})
++        if req["stream"] and r.status == 200:
++            c.sock.settimeout(None)
++            while True:
++                chunk = r.read1(65536)
++                if not chunk: break
++                send({"id": i, "b": base64.b64encode(chunk).decode()})
++        else:
++            send({"id": i, "b": base64.b64encode(r.read()).decode()})
++    except Exception as e:
++        send({"id": i, "err": type(e).__name__})
++    finally:
++        c = conns.pop(i, None)
++        try: c and c.close()
++        except Exception: pass
++        send({"id": i, "end": 1})
++for line in sys.stdin:
++    req = json.loads(line)
++    if req.get("cancel"):
++        c = conns.pop(req["id"], None)
++        try: c and c.close()
++        except Exception: pass
++        continue
++    threading.Thread(target=serve, args=(req,), daemon=True).start()
++os._exit(0)
++"""
++
++class Relay:
++    """One long-lived ssh + docker exec channel to the relay above; requests are multiplexed on it."""
++    def __init__(self):
++        self.lock = threading.Lock(); self.next_id = 0; self.queues = {}; self.proc = None
++    def _start(self):
++        self.proc = subprocess.Popen(["ssh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=20", CFG["ssh"], "docker", "exec", "-i", CFG["container"], "python3", "-I", "-c",
++                                      "'" + RELAY.replace("'", "'\"'\"'") + "'"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
++        threading.Thread(target=self._read, args=(self.proc,), daemon=True).start()
++    def _read(self, proc):
++        import queue
++        for line in proc.stdout:
++            try: msg = json.loads(line)
++            except ValueError: continue
++            q = self.queues.get(msg.get("id"))
++            if q: q.put(msg)
++        for q in list(self.queues.values()): q.put({"err": "relay closed", "end": 1})   # relay died: end every waiter
++    def open(self, req):
++        import queue
++        with self.lock:
++            if self.proc is None or self.proc.poll() is not None: self._start()
++            self.next_id += 1; i = self.next_id; q = queue.Queue(); self.queues[i] = q
++            self.proc.stdin.write((json.dumps({**req, "id": i}) + "\n").encode()); self.proc.stdin.flush()
++        return i, q
++    def cancel(self, i):
++        with self.lock:
++            self.queues.pop(i, None)
++            try: self.proc.stdin.write((json.dumps({"id": i, "cancel": 1}) + "\n").encode()); self.proc.stdin.flush()
++            except Exception: pass
++    def close(self):
++        if self.proc and self.proc.poll() is None: self.proc.terminate()
++
++RELAY_CHANNEL = Relay()
++
++CFG = {}
++INFLIGHT = {}
++
++def watch_inflight():
++    while True:
++        time.sleep(10)
++        now = time.time()
++        old = [(round(now - t, 1), what) for (t, what) in list(INFLIGHT.values()) if now - t > 10]
++        if old and CFG.get("log"):
++            trace("INFLIGHT >10s: " + "; ".join(f"{age}s {what}" for age, what in sorted(old, reverse=True)[:6]))
++
++def mask(url):
++    """host and path of a Teams/Graph URL with every id-like segment replaced (for the trace: no ids, no content)."""
++    from urllib.parse import urlsplit
++    u = urlsplit(url)
++    segs = [s if (re.fullmatch(r"[A-Za-z]+", s) or (len(s) < 14 and not re.search(r"\d{3}", s) and ":" not in s and "@" not in s)) else "*" for s in u.path.split("/")]
++    return u.netloc + "/".join(segs)[:110]
++
++def trace(line):
++    if CFG["log"]:
++        sys.stderr.write("%s.%03d TRACE %s\n" % (time.strftime("%H:%M:%S"), int(time.time() * 1000) % 1000, line)); sys.stderr.flush()
++
++def guard(tail, body):
++    """In the default (read-only) mode: answers for the app calls that could change something, else None."""
++    if tail == "request":
++        try:
++            req = json.loads(body)
++        except ValueError:
++            return None
++        method = str(req.get("method", "")).upper()
++        # Reads the app makes as POST: the profile lookup, presence and free/busy queries.
++        if method == "POST" and re.search(r"/api/mt/[a-z]+/beta/users/(?:fetchShortProfile|fetchFederated|useraggregatesettings)|/v1/presence/getpresence|graph\.microsoft\.com/v1\.0/me/calendar/getSchedule", str(req.get("url", ""))):
++            return None
++        if method != "GET":
++            trace(f"BLOCKED request {method} {mask(str(req.get('url','')))}")
++            return {"status": 403, "body": None}
++        return None
++    if tail == "call/command":
++        try:
++            req = json.loads(body)
++            name = next(iter(req)) if isinstance(req, dict) else str(req)
++        except ValueError:
++            name = "?"
++        trace(f"BLOCKED call/command {name}")
++        return "Ok"
++    if tail == "script":
++        try:
++            req = json.loads(body)
++        except ValueError:
++            req = {}
++        text = json.dumps(req)
++        if "authsvc/v1.0/authz" in str(req.get("body", "")) and "method: 'POST'" in str(req.get("body", "")) and "regionGtms" in str(req.get("body", "")):
++            return None   # the presence-service discovery: reads the region list, changes nothing
++        trace(f"BLOCKED script keys={sorted(req)[:8]} size={len(text)} head={str(req.get('body',''))[:700]!r} kind={req.get('kind')} app={req.get('app')}")
++        return {"error": {"kind": "blocked"}}
++    if re.fullmatch(rf"realtime/{ID}/(?:activity|resend)", tail):
++        trace(f"BLOCKED {tail.split('/')[-1]}")
++        return {}
++    return None
++DIST_OVERRIDE = []
++
++def route_kind(method, tail):
++    for m, pat, kind in ROUTES:
++        if m == method and re.fullmatch(pat, tail):
++            return kind
++    return None
++
++class Handler(http.server.BaseHTTPRequestHandler):
++    protocol_version = "HTTP/1.1"
++    server_version = "rt-real-proxy"
++    def log_message(self, fmt, *args):
++        if CFG["log"]:
++            sys.stderr.write("%s %s\n" % (time.strftime("%H:%M:%S"), fmt % args))
++    def send_json(self, status, payload):
++        data = json.dumps(payload).encode()
++        self.send_response(status); self.send_header("Content-Type", "application/json"); self.send_header("Cache-Control", "no-store")
++        self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
++    def do_HEAD(self): self.do_GET()
++    def do_POST(self): self.do_GET()
++    def do_GET(self):
++        path = self.path.split("?", 1)[0]; query = self.path.split("?", 1)[1] if "?" in self.path else ""
++        if path in ("/rteams", "/"):
++            self.send_response(302); self.send_header("Location", "/rteams/"); self.send_header("Content-Length", "0"); self.end_headers(); return
++        if path.startswith("/rteams/bridge/"):
++            return self.bridge(path[len("/rteams/bridge/"):], query)
++        if path.startswith("/rteams/"):
++            name = path[len("/rteams/"):] or "index.html"
++            # embed_test.html is a dev-only host page that sits next to this script, not in the bundle.
++            dist = HERE if name == "embed_test.html" else (DIST_OVERRIDE[0] if DIST_OVERRIDE else DIST)
++            if self.command == "POST" or name not in BUNDLE or not (dist / name).is_file():
++                return self.send_json(404, {"error": "Not found"})
++            file, enc = dist / name, None
++            accept = self.headers.get("Accept-Encoding", "")
++            for ext, e in ((".br", "br"), (".gz", "gzip")):
++                if e in accept and (dist / (name + ext)).is_file():
++                    file, enc = dist / (name + ext), e; break
++            data = file.read_bytes()
++            self.send_response(200); self.send_header("Content-Type", BUNDLE[name]); self.send_header("Cache-Control", "no-cache")
++            self.send_header("X-Content-Type-Options", "nosniff")
++            if enc: self.send_header("Content-Encoding", enc)
++            self.send_header("Content-Length", str(len(data))); self.end_headers()
++            if self.command != "HEAD": self.wfile.write(data)
++            return
++        self.send_json(404, {"error": "Not found"})
++    def bridge(self, tail, query):
++        kind = route_kind(self.command, tail)
++        if kind is None:
++            return self.send_json(404, {"error": "No such route"})
++        body = b""
++        if self.command == "POST":
++            n = int(self.headers.get("Content-Length") or 0)
++            if n > (MAX_SCRIPT if tail == "script" else MAX_JSON):
++                return self.send_json(413, {"error": "That is too large to send"})
++            body = self.rfile.read(n)
++        if CFG["guard"] and self.command == "POST":
++            answer = guard(tail, body)
++            if answer is not None:
++                status = 503 if tail == "script" else 200
++                return self.send_json(status, answer)
++        rq_url = ""
++        if tail == "request":
++            try: rq_url = f"{json.loads(body).get('method')} {mask(str(json.loads(body).get('url','')))}"
++            except Exception: pass
++        req = {"method": self.command, "path": f"/bridge/{tail}" + (f"?{query}" if query else ""), "stream": kind == STREAM,
++               "accept": "text/event-stream" if kind == STREAM else "application/json",
++               "body": base64.b64encode(body).decode() if self.command == "POST" else None,
++               "last_event_id": self.headers.get("Last-Event-ID")}
++        t_start = time.time()
++        i, q = RELAY_CHANNEL.open(req)
++        if kind != STREAM: INFLIGHT[i] = (t_start, rq_url or tail)
++        head, chunks, failed = None, [], False
++        try:
++            def next_message():
++                return q.get(timeout=130)
++            while head is None:   # the answer's status line
++                msg = next_message()
++                if "head" in msg: head = msg["head"]
++                elif "err" in msg or "end" in msg: failed = True; break
++            if failed or head is None or head.get("status") == 503 and not chunks and False:
++                return self.send_json(503, {"error": "Rusty Teams backend is not reachable"})
++            status = head["status"]
++            if kind == STREAM and status == 200:
++                self.send_response(200)
++                for k, v in (("Content-Type", "text/event-stream"), ("Cache-Control", "no-store"), ("X-Accel-Buffering", "no"), ("Connection", "close")):
++                    self.send_header(k, v)
++                self.end_headers(); self.close_connection = True
++                pending = b""
++                while True:
++                    msg = next_message()
++                    if "b" in msg:
++                        chunk = base64.b64decode(msg["b"])
++                        self.wfile.write(chunk); self.wfile.flush()
++                        if CFG["log"]:
++                            pending += chunk
++                            while b"\n" in pending:
++                                line, pending = pending.split(b"\n", 1)
++                                if line.startswith(b"data:"):
++                                    try:
++                                        ev = json.loads(line[5:])
++                                        desc = (sorted(ev)[:4] if isinstance(ev, dict) else type(ev).__name__)
++                                        st = ev.get("Status") if isinstance(ev, dict) else None
++                                        if isinstance(st, dict):
++                                            desc = f"{desc} kind={st.get('kind')} detail-len={len(str(st.get('detail','')))}"   # the status enum, not its text
++                                    except ValueError:
++                                        desc = "non-json"
++                                    trace(f"SSE {tail.split('/')[0]}/events {desc} ({len(line)} B)")
++                    if "end" in msg or "err" in msg:
++                        break
++                return
++            while True:
++                msg = next_message()
++                if "b" in msg: chunks.append(base64.b64decode(msg["b"]))
++                if "end" in msg or "err" in msg: break
++            data = b"".join(chunks)
++            if CFG["log"] and tail in ("request", "script", "realtime/open", "health"):
++                what = rq_url or tail
++                detail = ""
++                try:
++                    j = json.loads(data)
++                    if isinstance(j, dict):
++                        detail = f"wire-status={j.get('status')}" if "status" in j else f"keys={sorted(j)[:5]}"
++                        if isinstance(j.get("error"), dict): detail += f" error-kind={j['error'].get('kind')}"
++                        elif isinstance(j.get("error"), str): detail += f" error={j['error'][:60]}"
++                except ValueError:
++                    detail = "non-json"
++                if status != 200 and tail != "request":
++                    detail += f" body={data[:90]!r}"   # the backend's own error text, never Teams content
++                trace(f"{what} -> HTTP {status} {detail} ({len(data)} B) took {time.time() - t_start:.2f}s")
++            self.send_response(status); self.send_header("Content-Type", (head.get("type") or "application/json"))
++            self.send_header("Cache-Control", head.get("cache") or "no-store"); self.send_header("Content-Length", str(len(data))); self.end_headers()
++            self.wfile.write(data)
++        except (BrokenPipeError, ConnectionResetError):
++            pass
++        except Exception as error:   # queue.Empty and the like
++            if type(error).__name__ == "Empty":
++                try: self.send_json(504, {"error": "Rusty Teams backend did not answer"})
++                except Exception: pass
++            else:
++                raise
++        finally:
++            INFLIGHT.pop(i, None)
++            RELAY_CHANNEL.cancel(i)
++
++class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
++    daemon_threads = True
++    allow_reuse_address = True
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument("port", nargs="?", type=int, default=28700)
++    ap.add_argument("--ssh", required=True); ap.add_argument("--container", required=True); ap.add_argument("--log", action="store_true"); ap.add_argument("--no-guard", action="store_true", help="forward writes too (default: block them)"); ap.add_argument("--dist", help="bundle directory (default ../dist)")
++    a = ap.parse_args()
++    if a.dist: DIST_OVERRIDE.append(pathlib.Path(a.dist))
++    CFG.update(guard=not a.no_guard, ssh=a.ssh, container=a.container, log=a.log)
++    threading.Thread(target=watch_inflight, daemon=True).start()
++    srv = Server(("127.0.0.1", a.port), Handler)
++    def stop(*_):
++        RELAY_CHANNEL.close()
++        os._exit(0)
++    signal.signal(signal.SIGTERM, stop); signal.signal(signal.SIGINT, stop)
++    print(f"real proxy on http://127.0.0.1:{a.port}/rteams/", flush=True)
++    srv.serve_forever()
++
++main()
+diff --git a/crates/web-app/index.html b/crates/web-app/index.html
+new file mode 100644
+index 0000000000000000000000000000000000000000..762131f36962e116759bf28a608839201d87552c
+--- /dev/null
++++ b/crates/web-app/index.html
+@@ -0,0 +1,327 @@
++<!doctype html>
++<html lang="en"><head><meta charset="utf-8">
++<link rel="icon" href="data:,">
++<meta name="viewport" content="width=device-width, initial-scale=1">
++<title>Teams</title>
++<style>
++html,body{margin:0;height:100%;overflow:hidden;background:#0f0f10}
++/* Shown while the wasm loads (and the saved copy is put back): a dark frame shaped like the app,
++   removed when the app has painted (`window.__rtReady`). Inline on purpose: no asset to wait for. */
++#rt-skeleton{position:fixed;inset:0;z-index:2147483647;display:flex;flex-direction:column;background:#0f0f10;
++  color:#f4f4f5;font:13px system-ui,-apple-system,"Segoe UI",sans-serif;transition:opacity .18s ease-out}
++#rt-skeleton.done{opacity:0;pointer-events:none}
++#rt-skeleton .bar{flex:none;height:40px;display:flex;align-items:center;gap:10px;padding:0 14px;background:#161617}
++#rt-skeleton .dot{width:18px;height:18px;border-radius:5px;background:#232325}
++#rt-skeleton .search{flex:0 1 380px;height:24px;margin:0 auto;border-radius:7px;background:#232325}
++#rt-skeleton .main{flex:1;display:flex;gap:8px;padding:0 8px 8px;min-height:0}
++#rt-skeleton .rail{flex:none;width:44px;display:flex;flex-direction:column;gap:10px;padding-top:6px}
++#rt-skeleton .rail i{display:block;width:28px;height:28px;margin:0 auto;border-radius:8px;background:#232325}
++#rt-skeleton .side{flex:none;width:300px;border-radius:10px;background:#161617;padding:12px;box-sizing:border-box;overflow:hidden}
++#rt-skeleton .row{display:flex;align-items:center;gap:10px;height:52px}
++#rt-skeleton .av{flex:none;width:34px;height:34px;border-radius:50%;background:#232325}
++#rt-skeleton .ln{flex:1;display:flex;flex-direction:column;gap:7px}
++#rt-skeleton .ln b{display:block;height:9px;border-radius:5px;background:#232325}
++#rt-skeleton .ln b+b{height:8px;width:62%;background:#1c1c1e}
++#rt-skeleton .content{flex:1;min-width:0;border-radius:10px;background:#161617;display:flex;flex-direction:column;overflow:hidden}
++#rt-skeleton .head{flex:none;height:54px;display:flex;align-items:center;gap:10px;padding:0 18px;border-bottom:1px solid #1f1f21}
++#rt-skeleton .feed{flex:1;padding:18px;display:flex;flex-direction:column;gap:16px;overflow:hidden}
++#rt-skeleton .msg{display:flex;gap:10px}
++#rt-skeleton .msg .ln{max-width:60%}
++#rt-skeleton .compose{flex:none;height:44px;margin:0 18px 16px;border-radius:10px;background:#1c1c1e}
++#rt-skeleton .pulse{animation:rt-pulse 1.4s ease-in-out infinite}
++#rt-skeleton .msg-box{position:absolute;left:0;right:0;top:50%;transform:translateY(-50%);text-align:center;padding:0 24px;display:none}
++#rt-skeleton.failed .msg-box{display:block}
++#rt-skeleton.failed .pulse{animation:none;opacity:.35}
++#rt-skeleton .msg-box b{display:block;font-size:15px;font-weight:600;margin-bottom:8px;background:none;height:auto}
++#rt-skeleton .msg-box p{margin:0 auto;max-width:520px;color:#a1a1aa;line-height:1.5;word-break:break-word}
++@keyframes rt-pulse{50%{opacity:.55}}
++@media (prefers-reduced-motion:reduce){#rt-skeleton .pulse{animation:none}}
++@media (max-width:700px){#rt-skeleton .side{display:none}#rt-skeleton .rail{display:none}}
++</style></head>
++<body>
++<div id="rt-skeleton" aria-hidden="true"><div class="bar pulse"><span class="dot"></span><span class="search"></span><span class="dot"></span></div>
++<div class="main pulse"><div class="rail"><i></i><i></i><i></i><i></i></div>
++<div class="side"><div class="row"><span class="av"></span><span class="ln"><b></b><b></b></span></div><div class="row"><span class="av"></span><span class="ln"><b></b><b></b></span></div><div class="row"><span class="av"></span><span class="ln"><b></b><b></b></span></div><div class="row"><span class="av"></span><span class="ln"><b></b><b></b></span></div><div class="row"><span class="av"></span><span class="ln"><b></b><b></b></span></div><div class="row"><span class="av"></span><span class="ln"><b></b><b></b></span></div><div class="row"><span class="av"></span><span class="ln"><b></b><b></b></span></div><div class="row"><span class="av"></span><span class="ln"><b></b><b></b></span></div></div>
++<div class="content"><div class="head"><span class="av"></span><span class="ln" style="max-width:220px"><b></b></span></div>
++<div class="feed"><div class="msg"><span class="av"></span><span class="ln"><b></b><b></b></span></div><div class="msg"><span class="av"></span><span class="ln"><b></b><b></b></span></div><div class="msg"><span class="av"></span><span class="ln"><b></b><b></b></span></div></div>
++<div class="compose"></div></div></div>
++<div class="msg-box"><b id="rt-msg-title"></b><p id="rt-msg-text"></p></div></div>
++<script>
++// A plain script on purpose: it runs even when the module below cannot load (a stale or missing
++// web_app.js, a failed wasm download) and turns every way of not starting into text in place of the
++// endless shimmer. `window.__rtProblem(title, detail)` shows it; the page never sits on the skeleton.
++(function () {
++  window.__rtReady = false;
++  window.__rtStarted = false;
++  window.__rtProblem = function (title, detail) {
++    var sk = document.getElementById('rt-skeleton');
++    if (!sk || window.__rtReady) return;
++    document.getElementById('rt-msg-title').textContent = title;
++    document.getElementById('rt-msg-text').textContent = detail || '';
++    sk.classList.add('failed');
++    console.error('[rt] ' + title + (detail ? ': ' + detail : ''));
++  };
++  var shown = false;
++  function report(title, error) {
++    if (shown || window.__rtReady) return;
++    shown = true;
++    window.__rtProblem(title, String((error && (error.message || error.reason)) || error || ''));
++  }
++  // Before the first paint any uncaught error is a failed start. (Winit's "exceptions for control
++  // flow" is thrown to unwind and is not one.)
++  var benign = function (e) { return String((e && (e.message || e.reason || e)) || '').indexOf('Using exceptions for control flow') >= 0; };
++  addEventListener('error', function (e) { if (!benign(e.error || e.message)) report('Rusty Teams could not start', e.error || e.message); });
++  addEventListener('unhandledrejection', function (e) { if (!benign(e.reason)) report('Rusty Teams could not start', e.reason); });
++  // The app logs (it does not throw) when the browser gives it nothing to draw on.
++  var logged = console.error;
++  console.error = function () {
++    try {
++      var text = Array.prototype.join.call(arguments, ' ');
++      if (text.indexOf('Failed to initialize browser graphics') >= 0)
++        report('This browser cannot draw Rusty Teams', 'It needs WebGPU or WebGL2, and neither could be started (is hardware acceleration off?).');
++    } catch (_) {}
++    return logged.apply(console, arguments);
++  };
++  // The wasm is ~7 MB: say so when it takes long, and say plainly when nothing started at all.
++  setTimeout(function () { if (!window.__rtStarted && !shown) document.getElementById('rt-skeleton').setAttribute('data-slow', '1'); }, 15000);
++  setTimeout(function () {
++    if (!window.__rtStarted) report('Rusty Teams did not start', 'The app files did not finish loading in 40 s. Reload the page; if it stays, check the connection.');
++  }, 40000);
++})();
++</script>
++<script type="module">
++import init, { restore_snapshot, open_app, store_changes, take_snapshot, show_view, add_emoji_font, home_database_name, seed_database } from "./web_app.js?v=__BUNDLE_V__";
++
++// Everything the page fetches is same-origin and relative to this file: no CDN, no third party.
++const embedded = window.parent !== window;
++if (embedded) document.documentElement.classList.add('embedded');
++
++// The backend keeps a real-time stream per page, at most 8 in all, and frees one only after it
++// notices the reader is gone. A page that closes or reloads says so (best effort), or a few reloads
++// would leave nothing for the next page.
++const realtimeStreams = new Set();
++const pageFetch = window.fetch.bind(window);
++window.fetch = async function (input, init) {
++  const response = await pageFetch(input, init);
++  try {
++    const url = typeof input === 'string' ? input : input.url ?? String(input);
++    if (response.ok && url.includes('bridge/realtime/open'))
++      response.clone().json().then(body => { if (body?.id) realtimeStreams.add(body.id); }).catch(() => {});
++  } catch (_) { /* never let the bookkeeping break a request */ }
++  return response;
++};
++addEventListener('pagehide', () => {
++  for (const id of realtimeStreams)
++    pageFetch(`./bridge/realtime/${encodeURIComponent(id)}/stop`, { method: 'POST', keepalive: true, headers: { 'Content-Type': 'application/json' }, body: '{}' }).catch(() => {});
++  realtimeStreams.clear();
++});
++
++// A host page can ask for a main view ("chat", "calendar", "calls"). A request that comes before
++// the app is up waits.
++let started = false, wanted = null;
++addEventListener('message', event => {
++  if (event.origin !== location.origin || event.data?.type !== 'rusty-teams-view') return;
++  if (started) show_view(String(event.data.view)); else wanted = String(event.data.view);
++});
++
++// The local database (`cache.sqlite3`) lives in memory in the page. It is kept in IndexedDB: put
++// back before the app starts, saved a moment after writes settle and when the page is hidden.
++// `?fresh` starts from an empty profile (and forgets the saved one).
++const idb = new Promise((resolve, reject) => {
++  const open = indexedDB.open('rusty-teams-store', 1);
++  open.onupgradeneeded = () => open.result.createObjectStore('kv');
++  open.onsuccess = () => resolve(open.result);
++  open.onerror = () => reject(open.error);
++});
++const done = request => new Promise((resolve, reject) => {
++  request.onsuccess = () => resolve(request.result);
++  request.onerror = () => reject(request.error);
++});
++// Besides the database images, the same store holds notes of the page's own under keys that start
++// with `meta:` (never handed to the app). `meta:seed` says how old the saved copy is.
++const META_SEED = 'meta:seed';
++const isMeta = key => String(key).startsWith('meta:');
++async function loadSaved() {
++  const db = await idb;
++  const store = db.transaction('kv', 'readwrite').objectStore('kv');
++  if (new URLSearchParams(location.search).has('fresh')) { await done(store.clear()); return { saved: [], seed: null }; }
++  const [keys, values] = await Promise.all([done(store.getAllKeys()), done(store.getAll())]);
++  const entries = keys.map((key, i) => [key, values[i]]);
++  return { saved: entries.filter(([key]) => !isMeta(key)), seed: entries.find(([key]) => key === META_SEED)?.[1] ?? null };
++}
++async function putMeta(value) {
++  const db = await idb;
++  const tx = db.transaction('kv', 'readwrite');
++  tx.objectStore('kv').put(value, META_SEED);
++  await new Promise((resolve, reject) => { tx.oncomplete = resolve; tx.onerror = () => reject(tx.error); });
++}
++
++// A saved copy newer than this is used as it is; an older one (or none) is replaced by the server's
++// snapshot of the account when it has one, so the first screen does not wait for a full sync.
++const SEED_MAX_AGE_MS = 7 * 24 * 3600 * 1000;
++const hasHomeCopy = saved => saved.some(([key]) => String(key).endsWith('cache.sqlite3'));
++// Fetched while the wasm loads. Resolves to {skip: why} or {bytes, info}; never rejects.
++async function fetchSnapshot({ saved, seed }) {
++  const local = hasHomeCopy(saved);
++  if (local && seed?.savedAt && Date.now() - seed.savedAt < SEED_MAX_AGE_MS) return { skip: 'the saved copy is recent', local };
++  const get = (url, ms) => fetch(url, { signal: AbortSignal.timeout(ms), cache: 'no-store' });
++  try {
++    const metaResponse = await get('./bridge/snapshot/meta', 8000);
++    if (!metaResponse.ok) return { skip: `no server snapshot (HTTP ${metaResponse.status})`, local };
++    const info = await metaResponse.json();
++    if (local && seed?.etag && seed.etag === info.etag) return { skip: 'the saved copy is the server snapshot', local };
++    if (local && seed?.savedAt && info.syncedAt * 1000 <= seed.savedAt) return { skip: 'the saved copy is newer than the snapshot', local };
++    const response = await get('./bridge/snapshot', 60000);
++    if (!response.ok) return { skip: `snapshot not served (HTTP ${response.status})`, local };
++    return { bytes: new Uint8Array(await response.arrayBuffer()), info, local };
++  } catch (error) {
++    return { skip: `snapshot not fetched (${error?.name ?? error})`, local };
++  }
++}
++let saving = false, seededUnsaved = false;
++async function save() {
++  if (saving || persistOff) return;
++  saving = true;
++  try {
++    const [changed, present] = take_snapshot();
++    if (changed.length === 0) return;
++    const db = await idb;
++    const tx = db.transaction('kv', 'readwrite');
++    const store = tx.objectStore('kv');
++    for (const [key, bytes] of changed) store.put(bytes, key);
++    const keep = new Set(present);
++    for (const key of await done(store.getAllKeys())) if (!keep.has(key) && !isMeta(key)) store.delete(key);
++    // The copy is as old as its last change, except the first save after it was seeded: that
++    // one keeps the age of the snapshot.
++    if (seededUnsaved) seededUnsaved = false;
++    else store.put({ ...(await done(store.get(META_SEED)) ?? {}), savedAt: Date.now() }, META_SEED);
++    await new Promise((resolve, reject) => { tx.oncomplete = resolve; tx.onerror = () => reject(tx.error); });
++  } catch (error) {
++    console.warn('Saving the local database failed', error);
++  } finally {
++    saving = false;
++  }
++}
++// Debounce: save once the writes have been quiet for 1.5 s, but at the latest 10 s after the
++// first unsaved one. A slow sweep (30 s) catches databases the counter does not cover.
++function watchWrites() {
++  let seen = store_changes(), firstDirty = 0, lastChange = 0, lastSave = Date.now();
++  setInterval(() => {
++    const now = Date.now(), count = store_changes();
++    if (count !== seen) { seen = count; lastChange = now; if (!firstDirty) firstDirty = now; }
++    const due = firstDirty && (now - lastChange >= 1500 || now - firstDirty >= 10000);
++    if (due || now - lastSave >= 30000) { firstDirty = 0; lastSave = now; save(); }
++  }, 500);
++  addEventListener('pagehide', save);
++  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') save(); });
++}
++
++// The colour emoji face is 11 MB, so it is not part of the wasm: it is fetched after the app is up.
++async function loadEmojiFont() {
++  try {
++    const response = await fetch('./NotoColorEmoji.ttf');
++    if (response.ok) add_emoji_font(new Uint8Array(await response.arrayBuffer()));
++  } catch (error) {
++    console.warn('Emoji font not loaded', error);
++  }
++}
++
++function ready() {
++  window.__rtReady = true;
++  times.ready = Math.round(performance.now());
++  console.info(`[rt] app painted ${times.ready} ms after navigation start`, JSON.stringify(times));
++  const skeleton = document.getElementById('rt-skeleton');
++  if (skeleton) { skeleton.classList.add('done'); setTimeout(() => skeleton.remove(), 250); }
++  if (embedded) parent.postMessage({ type: 'rusty-teams-ready' }, location.origin);
++}
++
++window.__rtTimes = {};
++const times = window.__rtTimes;
++// The saved copy and (when it is missing or old) the server snapshot are fetched while the wasm
++// downloads and compiles.
++const savedPromise = loadSaved().catch(error => { console.warn('Could not read the saved database', error); return { saved: [], seed: null }; });
++const snapshotPromise = savedPromise.then(fetchSnapshot);
++
++// Puts the saved databases back and, when needed, replaces the home database by the server's
++// snapshot. Logs one line with the path taken: local copy, server snapshot or empty.
++// Nothing waits for the saved copy or the snapshot for ever: all of it must be settled by
++// START_BY ms after navigation start (and at least 1.5 s after the wasm is up), or the app starts
++// without it. A copy that could not be read is then never saved over (`persistOff`).
++const START_BY = 10000;
++let persistOff = false;
++const TIMED_OUT = Symbol('timed out');
++const within = (promise, deadline) => Promise.race([promise, new Promise(resolve => setTimeout(resolve, Math.max(0, deadline - performance.now()), TIMED_OUT))]);
++async function restoreAndSeed() {
++  const deadline = Math.max(START_BY, performance.now() + 1500);
++  let loaded = await within(savedPromise, deadline);
++  if (loaded === TIMED_OUT) {
++    console.warn(`[rt] the saved database did not open within ${START_BY / 1000} s: starting without it and not saving over it`);
++    loaded = { saved: [], seed: null }; persistOff = true;
++  }
++  try { restore_snapshot(loaded.saved); } catch (error) { console.warn('Could not restore the saved database', error); }
++  times.restored = Math.round(performance.now());
++  let plan = await within(snapshotPromise, deadline);
++  if (plan === TIMED_OUT) plan = { skip: `server snapshot not ready within ${START_BY / 1000} s` };
++  const local = loaded.saved.some(([key]) => key === home_database_name());
++  let path = local ? 'local copy' : 'empty', detail = plan.skip ?? '';
++  if (plan.bytes) {
++    try {
++      const how = seed_database(plan.bytes, plan.info.syncedAt);
++      path = 'server snapshot'; detail = `${how}, ${plan.bytes.length} bytes, taken ${new Date(plan.info.syncedAt * 1000).toISOString()}`;
++      seededUnsaved = true;
++      await putMeta({ savedAt: plan.info.syncedAt * 1000, etag: plan.info.etag, syncedAt: plan.info.syncedAt }).catch(() => {});
++    } catch (error) { detail = `snapshot not used (${error})`; }
++  }
++  times.seeded = Math.round(performance.now());
++  times.path = path;
++  console.info(`[rt] database: ${path}${detail ? ` (${detail})` : ''}; ${loaded.saved.length} saved image(s)`);
++}
++
++// Whether the browser can draw at all: WebGPU with an adapter, else WebGL2 (what the app tries,
++// in that order). Checked before the 7 MB wasm is spent on a browser that cannot show it.
++async function canDraw() {
++  try { if (navigator.gpu && await Promise.race([navigator.gpu.requestAdapter(), new Promise(r => setTimeout(r, 4000))])) return true; } catch (_) { /* try WebGL2 */ }
++  try { return !!document.createElement('canvas').getContext('webgl2'); } catch (_) { return false; }
++}
++
++// ready() may never run if the page is not shown (a hidden frame draws no frames). The app is up
++// by then, so the skeleton goes anyway, unless a problem is on it.
++function failsafeReady() {
++  setTimeout(() => {
++    if (window.__rtReady) return;
++    if (document.getElementById('rt-skeleton')?.classList.contains('failed')) return;
++    console.warn(`[rt] no first frame ${READY_WAIT / 1000} s after the app started (page hidden: ${document.visibilityState}); removing the skeleton`);
++    ready();
++  }, READY_WAIT);
++}
++const READY_WAIT = 10000;
++
++try {
++  const [wasmLoaded, drawable] = await Promise.all([
++    // A Response (not bytes) lets the browser stream-compile and cache the compiled module.
++    init({ module_or_path: fetch(new URL("./web_app_bg.wasm?v=__BUNDLE_V__", import.meta.url)) }).then(() => true),
++    canDraw(),
++  ]);
++  times.wasm = Math.round(performance.now());
++  window.__rtStarted = true;
++  if (!wasmLoaded) throw new Error('the app did not load');
++  if (!drawable) {
++    window.__rtProblem('This browser cannot draw Rusty Teams', 'It needs WebGPU or WebGL2, and neither is available (is hardware acceleration off?).');
++  } else {
++    try { await restoreAndSeed(); } catch (error) { console.warn('Could not restore the saved database', error); }
++    started = true;
++    if (wanted) show_view(wanted);
++    watchWrites();
++    loadEmojiFont();
++    failsafeReady();
++    open_app(ready);
++  }
++} catch (error) {
++  // Winit hands control to the browser event loop with this exception.
++  if (!String(error).includes('Using exceptions for control flow')) {
++    console.error(error);
++    window.__rtProblem('Rusty Teams could not start', String(error?.message ?? error));
++  }
++}
++</script>
++</body></html>
+diff --git a/crates/web-app/src/lib.rs b/crates/web-app/src/lib.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a7b97b19927e45dfee4755a062753b230ccaca0a
+--- /dev/null
++++ b/crates/web-app/src/lib.rs
+@@ -0,0 +1,75 @@
++//! Browser entry point: opens the app's main window on a canvas through the web platform.
++//!
++//! The page (`index.html`) drives it: it restores the saved databases with `restore_snapshot`,
++//! calls `open_app`, then polls `store_changes`/`take_snapshot` to save to IndexedDB.
++#![cfg(target_arch = "wasm32")]
++
++use js_sys::{Array, Function, Uint8Array};
++use wasm_bindgen::prelude::*;
++
++/// Puts saved databases back. `entries` is an array of `[name, Uint8Array]`. Call it before
++/// `open_app`.
++#[wasm_bindgen]
++pub fn restore_snapshot(entries: &Array) {
++    for entry in entries.iter() {
++        let entry: Array = entry.unchecked_into();
++        let (Some(name), bytes) = (entry.get(0).as_string(), Uint8Array::new(&entry.get(1))) else {
++            continue;
++        };
++        app::web_entry::restore_database(&name, &bytes.to_vec());
++    }
++}
++
++/// The name the home database is saved under (the key of its entry in the saved images).
++#[wasm_bindgen]
++pub fn home_database_name() -> String {
++    app::web_entry::home_database_name()
++}
++
++/// Replaces the home database by the server's snapshot, keeping this browser's drafts, outbox and
++/// settings. `synced_at` is when the server took it (unix seconds). Call it after
++/// `restore_snapshot` and before `open_app`. Answers `"created"` or `"replaced"`; fails with the
++/// reason, and the database is then what it was.
++#[wasm_bindgen]
++pub fn seed_database(bytes: &[u8], synced_at: f64) -> Result<String, String> {
++    app::web_entry::seed_database(bytes, synced_at as i64).map(str::to_owned)
++}
++
++/// Opens the app's main window. `ready` is called once, after the first frame is drawn.
++#[wasm_bindgen]
++pub fn open_app(ready: Function) {
++    app::web_entry::start(move || {
++        let _ = ready.call0(&JsValue::NULL);
++    });
++}
++
++/// A number that changes whenever the main database was written to.
++#[wasm_bindgen]
++pub fn store_changes() -> f64 {
++    app::web_entry::change_count() as f64
++}
++
++/// `[changed, present]`: `changed` is an array of `[name, Uint8Array]` for databases whose bytes
++/// differ from the last call, `present` the names of every database.
++#[wasm_bindgen]
++pub fn take_snapshot() -> Array {
++    let (changed, present) = app::web_entry::take_snapshot();
++    let changed: Array = changed
++        .into_iter()
++        .map(|(name, bytes)| Array::of2(&JsValue::from_str(&name), &Uint8Array::from(bytes.as_slice())))
++        .collect();
++    let present: Array = present.iter().map(|name| JsValue::from_str(name)).collect();
++    Array::of2(&changed, &present)
++}
++
++/// Switches the main view: `"chat"`, `"calendar"` or `"calls"`.
++#[wasm_bindgen]
++pub fn show_view(view: &str) {
++    app::web_entry::show_view(view);
++}
++
++/// Adds the colour emoji face, fetched by the page after start.
++#[wasm_bindgen]
++pub fn add_emoji_font(bytes: Vec<u8>) {
++    app::web_entry::add_emoji_font(bytes);
++}
+diff --git a/crates/web-shell/Cargo.toml b/crates/web-shell/Cargo.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..531e9fedc59f165d335cbb84b51b074acc43af39
+--- /dev/null
++++ b/crates/web-shell/Cargo.toml
+@@ -0,0 +1,13 @@
++[package]
++name = "web-shell"
++edition.workspace = true
++version.workspace = true
++license.workspace = true
++publish.workspace = true
++
++[lib]
++crate-type = ["cdylib", "rlib"]
++
++[target.'cfg(target_arch = "wasm32")'.dependencies]
++gpui-kit.workspace = true
++wasm-bindgen = "=0.2.129"
+diff --git a/crates/web-shell/build.sh b/crates/web-shell/build.sh
+new file mode 100755
+index 0000000000000000000000000000000000000000..a20a96cc81880b5b772252997abfd1cb51adfa65
+--- /dev/null
++++ b/crates/web-shell/build.sh
+@@ -0,0 +1,9 @@
++#!/bin/sh
++set -eu
++cd "$(dirname "$0")/../.."
++# wasm_thread (via gpui-pre-web default feature) uses a nightly feature gate; stable accepts it for that crate only
++RUSTC_BOOTSTRAP=wasm_thread cargo build -p web-shell --target wasm32-unknown-unknown --release
++rm -rf crates/web-shell/dist
++mkdir -p crates/web-shell/dist
++wasm-bindgen --target web --out-dir crates/web-shell/dist target/wasm32-unknown-unknown/release/web_shell.wasm
++cp crates/web-shell/index.html crates/web-shell/dist/
+diff --git a/crates/web-shell/index.html b/crates/web-shell/index.html
+new file mode 100644
+index 0000000000000000000000000000000000000000..6d0d10eb1e759c7980fe2abcf2aadc6a0001535b
+--- /dev/null
++++ b/crates/web-shell/index.html
+@@ -0,0 +1,9 @@
++<!doctype html>
++<html><head><meta charset="utf-8"><title>web-shell</title>
++<style>html,body{margin:0;height:100%}</style></head>
++<body>
++<script type="module">
++import init from "./web_shell.js";
++await init();
++</script>
++</body></html>
+diff --git a/crates/web-shell/src/lib.rs b/crates/web-shell/src/lib.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b1a50855b5c40f4ad7a687b2d70fc4e53f38f40c
+--- /dev/null
++++ b/crates/web-shell/src/lib.rs
+@@ -0,0 +1,64 @@
++//! Browser entry point: opens one GPUI window on a canvas through the web platform.
++#![cfg(target_arch = "wasm32")]
++
++use gpui_kit::component::button::Button;
++use gpui_kit::component::input::{Input, InputState};
++use gpui_kit::*;
++use wasm_bindgen::prelude::*;
++
++const FONT_FAMILY: &str = "Google Sans Flex";
++const FONT_FILES: [&[u8]; 2] = [
++    include_bytes!("../../app/assets/fonts/GoogleSansFlex-Regular.ttf"),
++    include_bytes!("../../app/assets/fonts/GoogleSansFlex-Bold.ttf"),
++];
++
++struct Demo {
++    count: u32,
++    input: Entity<InputState>,
++}
++
++impl Render for Demo {
++    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
++        div()
++            .size_full()
++            .font_family(FONT_FAMILY)
++            .flex()
++            .flex_col()
++            .gap_3()
++            .p_6()
++            .bg(rgb(0xffffff))
++            .text_color(rgb(0x111111))
++            .child("gpui-kit on the web")
++            .child(format!("Clicked {} times", self.count))
++            .child(
++                Button::new("count")
++                    .label("Count up")
++                    .on_click(cx.listener(|this, _, _, cx| {
++                        this.count += 1;
++                        cx.notify();
++                    })),
++            )
++            .child(Input::new(&self.input))
++    }
++}
++
++#[wasm_bindgen(start)]
++pub fn start() {
++    gpui_kit::platform::web_init();
++    gpui_kit::platform::application().run(|cx| {
++        gpui_kit::init(cx);
++        // The browser has no system fonts for the text system: embed the app's own face.
++        let fonts = FONT_FILES.iter().map(|b| std::borrow::Cow::Borrowed(*b)).collect();
++        let _ = cx.text_system().add_fonts(fonts);
++        gpui_kit::component::Theme::update(cx, |theme| {
++            theme.font_family = FONT_FAMILY.into();
++        });
++        let _ = gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
++            cx.new(|cx| Demo {
++                count: 0,
++                input: cx.new(|cx| InputState::new(window, cx).placeholder("Type here")),
++            })
++        });
++        cx.activate(true);
++    });
++}

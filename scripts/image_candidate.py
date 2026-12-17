@@ -437,7 +437,7 @@ def record_images(root: Path, output: Path):
     if os.environ.get("GITHUB_REPOSITORY") != REPOSITORY or not pr:
         raise ValueError("image candidate event is not a repository pull request")
     job_key = os.environ.get("MALRUNAR_CANDIDATE_JOB", "")
-    if not re.fullmatch(r"(?:build-targets--[a-z0-9-]+(?:--[a-z0-9-]+)*|media-bridge|work-browser|session-kit|thunderbird|thunderbird-mcp|msteams-mcp|teams-service)", job_key):
+    if not re.fullmatch(r"(?:build-targets--[a-z0-9-]+(?:--[a-z0-9-]+)*|media-bridge|work-browser|session-kit|thunderbird|thunderbird-mcp|msteams-mcp|teams-service|rusty-teams)", job_key):
         raise ValueError("candidate job key is not an approved image-test job")
     images = os.environ.get("MALRUNAR_CANDIDATE_IMAGES", "").split()
     if not images or len(set(images)) != len(images):
@@ -972,7 +972,7 @@ def expected_candidate_job(image):
         raise ValueError(f"unknown image in candidate receipt: {image}")
     dedicated_jobs = {
         "media-bridge", "work-browser", "session-kit", "thunderbird",
-        "thunderbird-mcp", "msteams-mcp", "teams-service",
+        "thunderbird-mcp", "msteams-mcp", "teams-service", "rusty-teams",
     }
     return image if image in dedicated_jobs else "build-targets--"
 

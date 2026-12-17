@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# The supervisord program of the rusty-teams component: the backend that holds the real Teams session in a
+# managed headless browser and serves the browser build's bridge on loopback. See ../README.md for every setting.
+set -euo pipefail
+
+self="$(readlink -f "${BASH_SOURCE[0]}")"
+RT_ROOT="$(cd "$(dirname "$self")/.." && pwd)"
+export RT_ROOT
+# shellcheck source=../lib/common.sh
+. "$RT_ROOT/lib/common.sh"
+
+if [ "${MALRUNAR_RUSTY_TEAMS_ENABLED:-1}" = 0 ]; then
+    rt_log 'MALRUNAR_RUSTY_TEAMS_ENABLED=0: not starting'
+    exit 0
+fi
+
+rt_require_backend
+token="${MALRUNAR_RUSTY_TEAMS_TOKEN:-}"
+[ -n "$token" ] || rt_die "$RT_EX_CONFIG" 'MALRUNAR_RUSTY_TEAMS_TOKEN is not set: the shared secret the proxy in front of the backend presents (at least 24 characters)'
+[ "${#token}" -ge "$RT_MIN_TOKEN_LENGTH" ] || rt_die "$RT_EX_CONFIG" "MALRUNAR_RUSTY_TEAMS_TOKEN is shorter than $RT_MIN_TOKEN_LENGTH characters"
+rt_drop_privileges "$self" "$@"
+rt_load_common_settings
+rt_browser_args
+
+listen="${MALRUNAR_RUSTY_TEAMS_LISTEN:-127.0.0.1:7721}"
+args=(--listen "$listen" "${RT_BROWSER_ARGS[@]}")
+
+# rt_flag VARIABLE DEFAULT: the 0/1 setting in the environment variable VARIABLE, as 0 or 1 in RT_FLAG.
+rt_flag() {
+    local name="$1" value
+    value="${!name:-$2}"
+    case "$value" in 0|1) RT_FLAG="$value" ;; *) rt_die "$RT_EX_CONFIG" "$name='$value' must be 1 or 0" ;; esac
+}
+# rt_number VARIABLE MIN MAX: the whole number setting in VARIABLE (empty or unset: RT_NUMBER is empty).
+rt_number() {
+    local name="$1" value
+    value="${!name:-}"
+    RT_NUMBER=''
+    [ -n "$value" ] || return 0
+    case "$value" in ''|*[!0-9]*) rt_die "$RT_EX_CONFIG" "$name='$value' is not a whole number" ;; esac
+    [ "${#value}" -le 9 ] && [ "$value" -ge "$2" ] && [ "$value" -le "$3" ] || rt_die "$RT_EX_CONFIG" "$name='$value' must be a number from $2 to $3"
+    RT_NUMBER="$value"
+}
+
+# The call devices are the server's own audio devices, named by the audio server's id or description. None is
+# ever taken from the system default (a default source can be a loopback monitor of the speaker, and the call
+# would record itself), so the call engine is started only when an audio input or output is configured.
+audio_input="${MALRUNAR_RUSTY_TEAMS_AUDIO_INPUT:-}"
+audio_output="${MALRUNAR_RUSTY_TEAMS_AUDIO_OUTPUT:-}"
+camera="${MALRUNAR_RUSTY_TEAMS_CAMERA:-}"
+guard_url="${MALRUNAR_RUSTY_TEAMS_CALL_GUARD_URL:-}"
+rt_flag MALRUNAR_RUSTY_TEAMS_CALL_GUARD_OPTIONAL 0
+guard_optional="$RT_FLAG"
+if [ -n "$guard_url" ]; then
+    case "$guard_url" in
+        http://*) ;;
+        *) rt_die "$RT_EX_CONFIG" "MALRUNAR_RUSTY_TEAMS_CALL_GUARD_URL='$guard_url' must be a loopback http:// URL" ;;
+    esac
+elif [ "$guard_optional" = 1 ]; then
+    rt_die "$RT_EX_CONFIG" 'MALRUNAR_RUSTY_TEAMS_CALL_GUARD_OPTIONAL=1 needs MALRUNAR_RUSTY_TEAMS_CALL_GUARD_URL'
+fi
+rt_flag MALRUNAR_RUSTY_TEAMS_CALLS 1
+if [ "$RT_FLAG" = 0 ]; then
+    args+=(--no-calls)
+elif [ -z "$audio_input" ] && [ -z "$audio_output" ]; then
+    rt_log 'no MALRUNAR_RUSTY_TEAMS_AUDIO_INPUT or MALRUNAR_RUSTY_TEAMS_AUDIO_OUTPUT: starting without calls (the system default audio devices are never used)'
+    args+=(--no-calls)
+else
+    [ -z "$audio_input" ] || args+=(--audio-input "$audio_input")
+    [ -z "$audio_output" ] || args+=(--audio-output "$audio_output")
+    [ -z "$camera" ] || args+=(--camera "$camera")
+    [ -z "$guard_url" ] || args+=(--call-guard-url "$guard_url")
+    [ "$guard_optional" = 0 ] || args+=(--call-guard-optional)
+fi
+rt_flag MALRUNAR_RUSTY_TEAMS_RING 0
+[ "$RT_FLAG" = 0 ] || args+=(--ring)
+
+# The mirror: a headless sync of the Teams account into a local cache that the page loads as a snapshot.
+rt_flag MALRUNAR_RUSTY_TEAMS_MIRROR 1
+mirror="$RT_FLAG"
+rt_number MALRUNAR_RUSTY_TEAMS_MIRROR_CHATS 1 200
+mirror_chats="$RT_NUMBER"
+rt_number MALRUNAR_RUSTY_TEAMS_MIRROR_HISTORY_DAYS 0 36500
+history_days="$RT_NUMBER"
+rt_flag MALRUNAR_RUSTY_TEAMS_MIRROR_HISTORY 1
+history="$RT_FLAG"
+if [ "$mirror" = 0 ]; then
+    args+=(--no-mirror)
+else
+    [ -z "$mirror_chats" ] || args+=(--mirror-chats "$mirror_chats")
+    if [ "$history" = 0 ]; then
+        args+=(--no-mirror-history)
+    elif [ -n "$history_days" ]; then
+        args+=(--mirror-history-days "$history_days")
+    fi
+fi
+
+# The backend takes the secret from WEB_BACKEND_TOKEN (never from an argument, which `ps` shows) and removes
+# it from its environment before it starts the browser; this script's own copy goes with the exec.
+rt_clean_environment
+unset MALRUNAR_RUSTY_TEAMS_TOKEN
+export WEB_BACKEND_TOKEN="$token"
+unset token
+mkdir -p "$RT_DATA_DIR"
+exec "$RT_BACKEND" "${args[@]}"

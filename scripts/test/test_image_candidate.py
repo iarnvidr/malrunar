@@ -561,7 +561,7 @@ class CandidateJobBindingTests(unittest.TestCase):
     def test_every_registered_image_uses_its_producer_class(self):
         dedicated = {
             "media-bridge", "work-browser", "session-kit", "thunderbird",
-            "thunderbird-mcp", "msteams-mcp", "teams-service",
+            "thunderbird-mcp", "msteams-mcp", "teams-service", "rusty-teams",
         }
         self.assertIn("paseo-runtime", images.IMAGES)
         self.assertIn("agent-dev-base", images.IMAGES)

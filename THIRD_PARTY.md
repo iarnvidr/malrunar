@@ -222,6 +222,34 @@ is `/opt/malrunar/teams-service/THIRD-PARTY.txt` and the licence files of each a
 `/opt/malrunar/teams-service/licenses/`. The Node service has no npm dependencies. Build-time only: the Go
 toolchain (BSD-3-Clause, the `golang` image).
 
+## rusty-teams
+
+`rusty-teams` is Apache-2.0 for its own scripts and patches. It contains
+
+- Rusty Teams, https://github.com/danieldaeschle/rusty-teams (MIT), built from the commit pinned in
+  `rusty-teams/pins.env`, with the patches of `rusty-teams/patches/` applied (the port of its UI to the
+  browser and the `web-backend` program are derived from it and are under the same MIT licence); the licence
+  is in the image as `/opt/malrunar/rusty-teams/licenses/rusty-teams-LICENSE`;
+- the vendored code that the upstream repository carries under `vendor/` (GPUI and its components, Apache-2.0;
+  nokhwa, Apache-2.0; deep_filter, MIT or Apache-2.0; webrtc-sys and libwebrtc bindings of the LiveKit Rust SDK,
+  Apache-2.0): their licence and notice files are kept in `/opt/malrunar/rusty-teams/licenses/crates/`;
+- the Rust packages of `Cargo.lock` that the web bundle and the backend are built from (MIT, Apache-2.0, BSD,
+  ISC, MPL-2.0 and others): name, version, licence and source of each are listed in
+  `/opt/malrunar/rusty-teams/THIRD-PARTY.txt`, and the licence files of each package are in
+  `/opt/malrunar/rusty-teams/licenses/crates/<name>-<version>/`;
+- the prebuilt WebRTC library of the LiveKit Rust SDK (`linux-x64-release`, BSD-3-Clause and the licences of the
+  third-party code inside libwebrtc), tag and sha256 in `rusty-teams/pins.env`, linked into `web-backend`; its
+  licence file is `licenses/libwebrtc-LICENSE.md`;
+- the assets of the upstream repository that are built into the bundle or the backend or shipped beside them:
+  the Noto Color Emoji font (SIL OFL 1.1, `web/NotoColorEmoji.ttf`), Google Sans Flex (SIL OFL 1.1), the Fluent
+  emoji and emojibase data (MIT), Material Symbols (Apache-2.0) and the segmentation models of the call engine
+  (their licences are named in the files); every licence or notice file under an `assets/` folder of the upstream
+  crates is in `/opt/malrunar/rusty-teams/licenses/assets/`.
+
+Build-time only: the Rust toolchain (MIT or Apache-2.0), wasm-bindgen's command line tool (MIT or Apache-2.0),
+clang, mold, CMake and the development headers from the Ubuntu snapshot. At run time the component uses the
+Firefox of `desktop-base` (unmodified).
+
 ## apps/desktop-wrapper (not part of any image)
 
 The macOS app is Apache-2.0 (the recipe and its own code). It is built with Tauri v2 and its crates

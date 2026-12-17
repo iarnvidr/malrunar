@@ -55,6 +55,7 @@ DEDICATED = {
     "thunderbird-mcp": ("thunderbird-mcp",),
     "msteams-mcp": ("msteams-mcp",),
     "teams-service": ("teams-service",),
+    "rusty-teams": ("rusty-teams",),
     "obs-control-e2e": ("obs-control", "media-bridge", "desktop-base", "obs-runtime"),
 }
 INFRASTRUCTURE_PATHS = (

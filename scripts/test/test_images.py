@@ -19,7 +19,7 @@ import malrunar_image as mi  # noqa: E402
 
 IGNORE = shutil.ignore_patterns(".git", "__pycache__", "node_modules")
 # Images that use no root pin at all, or only the one named in the test.
-NO_ROOT_PINS = ("media-bridge", "work-browser", "session-kit", "node", "tail-browser-mcp", "thunderbird", "thunderbird-mcp", "msteams-mcp", "teams-service", "paseo-runtime", "agent-dev-base")
+NO_ROOT_PINS = ("media-bridge", "work-browser", "session-kit", "node", "tail-browser-mcp", "thunderbird", "thunderbird-mcp", "msteams-mcp", "teams-service", "rusty-teams", "paseo-runtime", "agent-dev-base")
 
 
 def edit_pin(root, key, value):
@@ -63,7 +63,7 @@ class PinScopeTest(CopyCase):
     def test_base_image_bump_does_not_touch_scripts_only_components(self):
         edit_pin(self.head, "UBUNTU_IMAGE", "ubuntu:26.04@sha256:" + "0" * 64)
         changed = self.differing()
-        self.assertTrue({"media-bridge", "work-browser", "node", "tail-browser-mcp", "msteams-mcp", "teams-service"}.isdisjoint(changed))
+        self.assertTrue({"media-bridge", "work-browser", "node", "tail-browser-mcp", "msteams-mcp", "teams-service", "rusty-teams"}.isdisjoint(changed))
         self.assertIn("desktop-base", changed)
         self.assertIn("obs-runtime", changed)  # through its parent
 
@@ -114,7 +114,7 @@ class PlanTest(CopyCase):
     def test_components_follow_desktop_base(self):
         (self.head / "desktop-base" / "share" / "new").write_text("x")
         changed = self.run_plan(["desktop-base/share/new"])
-        self.assertEqual(set(changed), {"desktop-base", "obs-runtime", "obs-control", "media-bridge", "work-browser", "session-kit", "thunderbird", "thunderbird-mcp", "msteams-mcp", "teams-service"})
+        self.assertEqual(set(changed), {"desktop-base", "obs-runtime", "obs-control", "media-bridge", "work-browser", "session-kit", "thunderbird", "thunderbird-mcp", "msteams-mcp", "teams-service", "rusty-teams"})
         self.assertNotIn("node", changed)
         self.assertNotIn("guacd", changed)
 
@@ -164,7 +164,7 @@ class PlanTest(CopyCase):
 
     def test_every_image_is_in_a_build_group_or_has_a_job(self):
         grouped = {image for group in ci.BUILD_GROUPS for image in group}
-        has_job = {"media-bridge", "work-browser", "session-kit", "thunderbird", "thunderbird-mcp", "msteams-mcp", "teams-service"}
+        has_job = {"media-bridge", "work-browser", "session-kit", "thunderbird", "thunderbird-mcp", "msteams-mcp", "teams-service", "rusty-teams"}
         self.assertEqual(grouped | has_job, set(mi.IMAGES))
         self.assertFalse(grouped & has_job)
 

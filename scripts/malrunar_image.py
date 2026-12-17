@@ -62,6 +62,7 @@ IMAGES = {
     "thunderbird-mcp": None,
     "msteams-mcp": None,
     "teams-service": None,
+    "rusty-teams": None,
     "devops-service": None,
     "paseo-runtime": None,
     "agent-dev-base": None,
@@ -76,6 +77,7 @@ TESTED_WITH = {
     "thunderbird-mcp": ("desktop-base", "node", "thunderbird"),
     "msteams-mcp": ("desktop-base", "node", "work-browser"),
     "teams-service": ("desktop-base", "node", "msteams-mcp"),
+    "rusty-teams": ("desktop-base",),
 }
 # Files that do not influence image content.
 EXCLUDED_DIRS = {"test", "__pycache__", "node_modules", ".git"}
