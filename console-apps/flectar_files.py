@@ -35,6 +35,7 @@ import email.policy
 import email.utils
 import html.parser
 import json
+import mmap
 import os
 import re
 import select
@@ -91,6 +92,12 @@ def split_uri(uri):
     host = unquote(parts.netloc.rpartition("@")[2])
     names = [p for p in parts.path.split("/") if p]
     return parts.scheme, host, names
+
+
+def split_user(uri):
+    """The user name of a folder URI (percent-decoded), or ""."""
+    netloc = urlsplit(uri).netloc
+    return unquote(netloc.rpartition("@")[0]) if "@" in netloc else ""
 
 
 # --- reading messages ---------------------------------------------------------------------
@@ -293,24 +300,63 @@ def _classify(entry):
     return None
 
 
+PREF_SERVER = re.compile(r'^user_pref\("mail\.server\.(server\d+)\.(hostname|userName|directory-rel)",\s*"((?:[^"\\]|\\.)*)"\);')
+
+
+def server_prefs(profile):
+    """{(server host, user name): relative directory} from the client's prefs.js (hostname, userName, directory-rel
+    of each mail.server.*): the folder of an account is not always named after its host (a second account on the
+    same host lives in `<host>-1`), so the directory is read from the settings and not guessed from the name."""
+    servers = {}
+    try:
+        with open(os.path.join(profile, "prefs.js"), encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                match = PREF_SERVER.match(line)
+                if match:
+                    servers.setdefault(match.group(1), {})[match.group(2)] = match.group(3).replace("\\\\", "\\").replace('\\"', '"')
+    except OSError:
+        return {}
+    out = {}
+    for entry in servers.values():
+        rel, host = entry.get("directory-rel", ""), entry.get("hostname")
+        if host and rel.startswith("[ProfD]"):
+            out[(host.casefold(), (entry.get("userName") or "").casefold())] = rel[len("[ProfD]"):].strip("/")
+    return out
+
+
 def server_dirs(profile):
-    """{(root, casefolded server name): directory} of the mail stores in a profile."""
+    """{(server host, user name or None): directory} of the mail stores in a profile. Accounts named in prefs.js are
+    keyed by host and user; every other directory under the store roots is keyed by its name (user None)."""
     found = {}
     for root in STORE_ROOTS:
         for name, entry in _entries(os.path.join(profile, root)).items():
             try:
                 if entry.is_dir(follow_symlinks=False):
-                    found[name.casefold()] = entry.path
+                    found[(name.casefold(), None)] = entry.path
             except OSError:
                 pass
+    for (host, user), rel in server_prefs(profile).items():
+        path = os.path.normpath(os.path.join(profile, rel))
+        if path.startswith(os.path.normpath(profile) + os.sep) and os.path.isdir(path):
+            found[(host, user)] = path
     return found
+
+
+def _server_base(profile_servers, host, user):
+    """The directory of the account a folder URI names: host and user from prefs.js, else the directory named like the host."""
+    host, user = host.casefold(), (user or "").casefold()
+    if (host, user) in profile_servers:
+        return profile_servers[(host, user)]
+    if any(h == host and u is not None for (h, u) in profile_servers):
+        return None     # the settings know accounts on this host and none is this user's: never another account's folder
+    return profile_servers.get((host, None))
 
 
 def locate(profile_servers, uri):
     """Where the host's folder `uri` is on disk, or None. Walks `<server>/<A>.sbd/<B>` by comparing names
     with norm() so percent-escapes and modified UTF-7 do not matter."""
     scheme, host, names = split_uri(uri)
-    base = profile_servers.get(host.casefold())
+    base = _server_base(profile_servers, host, split_user(uri))
     if base is None or not names:
         return None
     for depth, name in enumerate(names):
@@ -344,7 +390,7 @@ def all_folders(profile_servers):
             if name.endswith(SBD):
                 walk(entry.path)
 
-    for base in profile_servers.values():
+    for base in sorted(set(profile_servers.values())):
         walk(base)
     return out
 
@@ -449,16 +495,27 @@ class MboxState:
         self.messages = {}      # id -> Ref
 
 
+MBOX_SEPARATOR = re.compile(rb"\n\r?\nFrom ")
+
+
 def mbox_boundaries(fh, start, size):
-    """Offsets of the lines that begin a message (`From ` after a blank line or at the start) from `start` on."""
-    fh.seek(start)
-    offsets, position, previous_blank = [], start, True
-    for line in fh:
-        if previous_blank and line.startswith(b"From "):
-            offsets.append(position)
-        previous_blank = line in (b"\n", b"\r\n")
-        position += len(line)
-    return offsets, position
+    """Offsets of the lines that begin a message (`From ` after a blank line, or at `start`) from `start` on, and the
+    end of what was looked at. The file is searched through a memory map, so a large folder costs a scan at the
+    speed of the disk and no memory."""
+    if size <= start:
+        return [], start
+    try:
+        view = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)
+    except (ValueError, OSError):
+        return [], start
+    try:
+        end = min(size, len(view))
+        offsets = [start] if view[start:start + 5] == b"From " else []
+        for match in MBOX_SEPARATOR.finditer(view, start, end):
+            offsets.append(match.end() - 5)
+        return offsets, end
+    finally:
+        view.close()
 
 
 class MboxScanner:
@@ -696,6 +753,11 @@ class CalendarFile:
                     shutil.rmtree(tmp, ignore_errors=True)
         if not seen:
             self.reason = "no cal_events table in any calendar database"
+            return False, 0, None
+        if count == 0:
+            # an empty local calendar says nothing about the calendar the host shows (that one lives elsewhere):
+            # its (never) changes must not stop the polling
+            self.reason = "the local calendar database holds no events"
             return False, 0, None
         self.reason = None
         return True, count, newest

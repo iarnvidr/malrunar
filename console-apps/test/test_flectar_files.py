@@ -409,6 +409,12 @@ class CalendarFileTests(unittest.TestCase):
         db.commit()
         return db
 
+    def test_a_known_schema_with_no_events_is_not_usable_so_the_polling_stays(self):
+        self.make(rows=0).close()
+        calendar = ff.CalendarFile(str(self.profile))
+        self.assertEqual(calendar.check()[0], False)
+        self.assertIn("no events", calendar.reason)
+
     def test_the_known_schema_is_read_for_its_size_and_newest_change(self):
         self.make().close()
         ok, count, newest = ff.CalendarFile(str(self.profile)).check()
@@ -462,6 +468,7 @@ class CalendarPushTests(Tree):
         (self.profile / "calendar-data").mkdir()
         db = sqlite3.connect(self.profile / "calendar-data" / "local.sqlite")
         db.execute("CREATE TABLE cal_events(cal_id TEXT, id TEXT, title TEXT, event_start INTEGER, event_end INTEGER, last_modified INTEGER)")
+        db.execute("INSERT INTO cal_events VALUES('c','0','ZZ',1,2,3)")
         db.commit()
         db.close()
         self.host_lists(**{INBOX: []})
@@ -527,6 +534,127 @@ class WatchTests(Tree):
             self.assertIsNotNone(self.mirror.file_ref(INBOX, "zz-w@example.org"))
         finally:
             ingest.stop()
+
+
+def prefs_line(server, name, value):
+    return 'user_pref("mail.server.%s.%s", "%s");\n' % (server, name, value)
+
+
+class RealProfileShapeTests(Tree):
+    """Patterns measured on a real profile (two accounts on one host, the second in `<host>-1` and using the mbox
+    store, a local-folders store, maildir folders with only cur/ and tmp/, CRLF files with a constant
+    X-Mozilla-Status, messages without a Message-ID), rebuilt from synthetic "ZZ" data."""
+
+    def prefs(self):
+        text = ""
+        for server, user, rel, kind in (("server1", "zzone@example.org", "ImapMail/" + SERVER + "-1", "imap"),
+                                        ("server2", "zztwo@example.org", "ImapMail/" + SERVER, "imap"),
+                                        ("server3", "nobody", "Mail/Local Folders", "none")):
+            host = "Local Folders" if kind == "none" else SERVER
+            text += prefs_line(server, "hostname", host) + prefs_line(server, "userName", user) + prefs_line(server, "type", kind)
+            text += prefs_line(server, "directory-rel", "[ProfD]" + rel)
+        (self.profile / "prefs.js").write_text('// ZZ\n' + text)
+
+    def uri(self, user, *names):
+        return "imap://%s@%s/%s" % (user.replace("@", "%40"), SERVER, "/".join(names))
+
+    async def test_two_accounts_on_one_host_each_get_their_own_directory(self):
+        self.prefs()
+        first, second = self.root / "profile" / "ImapMail" / (SERVER + "-1"), self.store
+        put(first, "ZZ Box", b"From - Mon Dec  1 10:00:00 2030\nMessage-ID: <zz-one@example.org>\nSubject: ZZ\n\nbody\n\n")
+        put(second / "INBOX" / "cur", "1.eml", eml("zz-two@example.org"))
+        a, b = self.uri("zzone@example.org", "ZZ%20Box"), self.uri("zztwo@example.org", "INBOX")
+        servers = ff.server_dirs(str(self.profile))
+        self.assertEqual(ff.locate(servers, a).path, str(first / "ZZ Box"))
+        self.assertEqual(ff.locate(servers, b).path, str(second / "INBOX"))
+        self.assertIsNone(ff.locate(servers, self.uri("zzthree@example.org", "INBOX")))      # never another account's folder
+        self.host_lists(**{a: ["zz-one@example.org"], b: ["zz-two@example.org"]})
+        ingest = self.make_ingest()
+        ingest.cycle()
+        self.assertEqual(ingest.status["unmapped"], [])
+        self.assertIsNotNone(self.mirror.file_ref(a, "zz-one@example.org"))
+        self.assertIsNotNone(self.mirror.file_ref(b, "zz-two@example.org"))
+        self.assertIsNone(self.mirror.file_ref(a, "zz-two@example.org"))
+
+    async def test_the_local_folders_store_is_found_through_the_settings(self):
+        self.prefs()
+        put(self.profile / "Mail" / "Local Folders", "ZZ Old", mbox_bytes(("zz-l1@example.org", 0)))
+        local = "mailbox://nobody@Local%20Folders/ZZ%20Old"
+        self.host_lists(**{local: ["zz-l1@example.org"]})
+        ingest = self.make_ingest()
+        ingest.cycle()
+        self.assertIsNotNone(self.mirror.file_ref(local, "zz-l1@example.org"))
+
+    async def test_a_profile_without_settings_falls_back_to_directories_named_like_the_host(self):
+        put(self.maildir("INBOX", "cur"), "1.eml", eml("zz-d@example.org"))
+        uri = self.uri("zztwo@example.org", "INBOX")
+        self.assertEqual(ff.server_prefs(str(self.profile)), {})
+        self.assertEqual(ff.locate(ff.server_dirs(str(self.profile)), uri).path, str(self.maildir("INBOX")))
+
+    async def test_real_maildir_files_crlf_constant_status_no_new_directory_and_a_tmp_file(self):
+        folder = self.maildir("INBOX")
+        name = "1760000000.A123456A7A8901.zz-zzzzzzzzzzzzzz.eml"
+        raw = (b"X-Mozilla-Status: 0001\r\nX-Mozilla-Status2: 00000000\r\n" +
+               eml("zz-crlf@example.org", body="ZZ crlf body").replace(b"\n", b"\r\n").replace(b"\r\r\n", b"\r\n"))
+        put(folder / "cur", name, raw)
+        put(folder / "tmp", "1760000001.A1A2.zz-zzzzzzzzzzzzzz.eml", eml("zz-tmp@example.org"))      # being delivered: never read
+        self.host_lists(**{INBOX: ["zz-crlf@example.org", "zz-tmp@example.org"]})
+        ingest = self.make_ingest()
+        ingest.cycle()
+        self.assertFalse((folder / "new").exists())
+        self.assertIsNotNone(self.mirror.file_ref(INBOX, "zz-crlf@example.org"))
+        self.assertIsNone(self.mirror.file_ref(INBOX, "zz-tmp@example.org"))
+        self.assertEqual(self.mirror.body(INBOX, "zz-crlf@example.org")["text"].strip(), "ZZ crlf body")
+        self.assertEqual(self.mirror.file_ref(INBOX, "zz-crlf@example.org").flags, 0)      # the file's flags are constant: only the host's count
+
+    async def test_minimal_text_messages_without_message_id_or_date_are_counted_and_left_to_the_host(self):
+        raw = (b"X-Mozilla-Status: 0001\r\nX-Mozilla-Status2: 00000000\r\nMIME-Version: 1.0\r\nContent-Type: text/plain\r\n"
+               b"From: ZZ <zz@example.org>\r\nTo: o@example.org\r\nSubject: ZZ note\r\nContent-Transfer-Encoding: 7bit\r\n\r\nZZ text\r\n")
+        for i in range(5):
+            put(self.maildir("INBOX", "cur"), "%d.eml" % i, raw)
+        put(self.maildir("INBOX", "cur"), "9.eml", eml("zz-real@example.org"))
+        self.host_lists(**{INBOX: ["zz-real@example.org", "md5:ZZZZZZZZZZZZZZZZZZZZZZ=="]})
+        ingest = self.make_ingest()
+        ingest.cycle()
+        self.assertEqual(ingest.stats[INBOX]["noMessageId"], 5)
+        self.assertEqual(len(self.mirror.pending_bodies(10, 0)), 1)         # the invented id is the host's to read
+
+    async def test_msf_files_without_a_folder_and_folders_without_a_directory_are_ignored(self):
+        put(self.store, "Trash.msf", b"// <!-- <mdb:mork:z v=\"1.4\"/> -->")
+        put(self.store, "INBOX.msf", b"// <!-- <mdb:mork:z v=\"1.4\"/> -->")
+        put(self.maildir("INBOX", "cur"), "1.eml", eml("zz-i@example.org"))
+        (self.store / "Projekt X.sbd").mkdir()
+        put(self.store / "Projekt X.sbd", "Under", mbox_bytes(("zz-u@example.org", 0)))
+        put(self.store / "Projekt X.sbd", "Under.msf", b"x")
+        under = BASE + "Projekt%20X/Under"
+        self.host_lists(**{INBOX: ["zz-i@example.org"], BASE + "Trash": [], under: ["zz-u@example.org"]})
+        ingest = self.make_ingest()
+        ingest.cycle()
+        self.assertEqual(ingest.status["unmapped"], [BASE + "Trash"])
+        self.assertIsNotNone(self.mirror.file_ref(under, "zz-u@example.org"))
+
+
+class MboxBoundaryTests(unittest.TestCase):
+    def boundaries(self, data, start=0):
+        with tempfile.NamedTemporaryFile() as fh:
+            fh.write(data)
+            fh.flush()
+            with open(fh.name, "rb") as reader:
+                return ff.mbox_boundaries(reader, start, len(data))
+
+    def test_boundaries_follow_blank_lines_and_ignore_quoted_from_lines(self):
+        data = b"From - a\nSubject: x\n\nbody\n>From y\nFrom z\n\nFrom - b\r\nSubject: y\r\n\r\nbody\r\n\r\nFrom - c\nSubject: z\n\nlast\n"
+        offsets, end = self.boundaries(data)
+        self.assertEqual([data[o:o + 8] for o in offsets], [b"From - a", b"From - b", b"From - c"])
+        self.assertEqual(end, len(data))
+
+    def test_a_later_start_finds_only_the_new_messages(self):
+        data = b"From - a\nSubject: x\n\nbody\n\nFrom - b\nSubject: y\n\nbody\n\nFrom - c\nSubject: z\n\nlast\n"
+        first = self.boundaries(data)[0]
+        offsets, end = self.boundaries(data, first[1])
+        self.assertEqual(offsets, first[1:])
+        self.assertEqual(self.boundaries(data, len(data))[0], [])
+        self.assertEqual(self.boundaries(b"")[0], [])
 
 
 if __name__ == "__main__":

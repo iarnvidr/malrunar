@@ -213,7 +213,7 @@ and the polling path above is what runs.
 
 - **What is read.** Maildir stores (one `.eml` per message under `cur/` and `new/`) and mbox stores (offsets kept, only the
   appended part is read; an in-place `X-Mozilla-Status` deleted flag drops the message; a smaller file, another inode or a changed
-  start means compaction and the folder is read again from its start). Folder names are decoded (`.sbd` nesting, `%`-escapes,
+  start means compaction and the folder is read again from its start). The account directory is read from the client's `prefs.js` (`hostname`, `userName`, `directory-rel` of each `mail.server.*`), not guessed from the host name: a second account on the same host lives in `<host>-1`, and a folder URI is matched on host and user (a user the settings do not know is never mapped to another account's folder). Without a `prefs.js` a directory named like the host is used. Folder names are decoded (`.sbd` nesting, `%`-escapes,
   modified UTF-7) and matched to the host's folder ids; a folder whose disk name cannot be matched is matched by the message ids
   it holds, and an unmatched one is listed in the status and left to the polling path.
 - **Identity.** A message's id is its `Message-ID` header without the angle brackets, which is what the host's mail interface
@@ -225,13 +225,14 @@ and the polling path above is what runs.
   index files (a Mork parser would be a second, fragile reader for state the host already gives cheaply). A message that has
   HTML is shown with the host's sanitised document, fetched once on first open and then kept; this module does not produce
   HTML for a browser.
+- **Speed and shape.** Measured on a real profile: about 50 files/s on a busy machine at low priority, all message files CRLF, the X-Mozilla-Status of maildir files constant (read bit only, so it is never used: flags come from the host), duplicates by Message-ID around 12 % of files and files without a Message-ID around 10 % (small synthetic text messages, concentrated in a few folders; their id is invented by the client from a hash this reader cannot reproduce, so their bodies come from the host). Large mbox folders are scanned through a memory map.
 - **Change signal.** inotify (through `ctypes`, Linux only; `FLECTAR_FILE_WATCH=0` or another system uses a periodic rescan)
   marks the folder that changed so the host's list is read now; half-written files wait until the size and time are steady.
   The status (`files` in `/api/flectar/status`) counts, per folder, the messages the host lists that have a file and those that do not (`hostOnly`: not downloaded, or no `Message-ID`); membership itself stays with the host's list and its reconciliation.
 - **Calendar.** The client's local calendar database (`calendar-data/*.sqlite`) is opened read-only (`mode=ro`, WAL tolerated,
   read from a copy when locked) only to check that its `cal_events` table has the columns this reader knows and to see
   that it changed. A change wakes one calendar sync; the events themselves still come from the host's calendar API, because
-  recurring events are expanded there. An unknown schema is reported and the polling interval stays.
+  recurring events are expanded there. An unknown schema, or a local calendar with no events (the calendar the host shows may live elsewhere, and an empty file never changes), is reported and the polling interval stays. Even when it is used, a sync runs at least hourly.
 
 ## Rusty Teams routes
 

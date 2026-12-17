@@ -20,7 +20,7 @@
     },
     {
       "name": "flectar_mirror.py",
-      "sha256": "383674801cc748f39e9e992b958dd12b39fc96d4db1fdbcd3e14abb257cf469b",
+      "sha256": "c84882c58163944f6abd53506f9f1ef4f6ed6e72f21b7f821026db2d99824af7",
       "hostInterface": 1
     },
     {
@@ -45,7 +45,7 @@
     },
     {
       "name": "flectar_files.py",
-      "sha256": "491ff8189c9fa62fc79a0a06c6e283e901eee3b0daa2d7ec45b1c124a5ac9a94",
+      "sha256": "bc6a2f0e8d48513b944ae6bdc6fd40b877580b97bba3f1f0f2365b6552a280c7",
       "hostInterface": 1
     }
   ]
