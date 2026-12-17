@@ -25,15 +25,15 @@ rt_browser_args
 listen="${MALRUNAR_RUSTY_TEAMS_LISTEN:-127.0.0.1:7721}"
 args=(--listen "$listen" "${RT_BROWSER_ARGS[@]}")
 
-# rt_flag NAME DEFAULT: the 0/1 setting MALRUNAR_RUSTY_TEAMS_<NAME>, as 0 or 1 in RT_FLAG.
+# rt_flag VARIABLE DEFAULT: the 0/1 setting in the environment variable VARIABLE, as 0 or 1 in RT_FLAG.
 rt_flag() {
-    local name="MALRUNAR_RUSTY_TEAMS_$1" value
+    local name="$1" value
     value="${!name:-$2}"
     case "$value" in 0|1) RT_FLAG="$value" ;; *) rt_die "$RT_EX_CONFIG" "$name='$value' must be 1 or 0" ;; esac
 }
-# rt_number NAME MIN MAX: the whole number setting MALRUNAR_RUSTY_TEAMS_<NAME> (empty or unset: RT_NUMBER is empty).
+# rt_number VARIABLE MIN MAX: the whole number setting in VARIABLE (empty or unset: RT_NUMBER is empty).
 rt_number() {
-    local name="MALRUNAR_RUSTY_TEAMS_$1" value
+    local name="$1" value
     value="${!name:-}"
     RT_NUMBER=''
     [ -n "$value" ] || return 0
@@ -49,7 +49,7 @@ audio_input="${MALRUNAR_RUSTY_TEAMS_AUDIO_INPUT:-}"
 audio_output="${MALRUNAR_RUSTY_TEAMS_AUDIO_OUTPUT:-}"
 camera="${MALRUNAR_RUSTY_TEAMS_CAMERA:-}"
 guard_url="${MALRUNAR_RUSTY_TEAMS_CALL_GUARD_URL:-}"
-rt_flag CALL_GUARD_OPTIONAL 0
+rt_flag MALRUNAR_RUSTY_TEAMS_CALL_GUARD_OPTIONAL 0
 guard_optional="$RT_FLAG"
 if [ -n "$guard_url" ]; then
     case "$guard_url" in
@@ -59,7 +59,7 @@ if [ -n "$guard_url" ]; then
 elif [ "$guard_optional" = 1 ]; then
     rt_die "$RT_EX_CONFIG" 'MALRUNAR_RUSTY_TEAMS_CALL_GUARD_OPTIONAL=1 needs MALRUNAR_RUSTY_TEAMS_CALL_GUARD_URL'
 fi
-rt_flag CALLS 1
+rt_flag MALRUNAR_RUSTY_TEAMS_CALLS 1
 if [ "$RT_FLAG" = 0 ]; then
     args+=(--no-calls)
 elif [ -z "$audio_input" ] && [ -z "$audio_output" ]; then
@@ -72,17 +72,17 @@ else
     [ -z "$guard_url" ] || args+=(--call-guard-url "$guard_url")
     [ "$guard_optional" = 0 ] || args+=(--call-guard-optional)
 fi
-rt_flag RING 0
+rt_flag MALRUNAR_RUSTY_TEAMS_RING 0
 [ "$RT_FLAG" = 0 ] || args+=(--ring)
 
 # The mirror: a headless sync of the Teams account into a local cache that the page loads as a snapshot.
-rt_flag MIRROR 1
+rt_flag MALRUNAR_RUSTY_TEAMS_MIRROR 1
 mirror="$RT_FLAG"
-rt_number MIRROR_CHATS 1 200
+rt_number MALRUNAR_RUSTY_TEAMS_MIRROR_CHATS 1 200
 mirror_chats="$RT_NUMBER"
-rt_number MIRROR_HISTORY_DAYS 0 36500
+rt_number MALRUNAR_RUSTY_TEAMS_MIRROR_HISTORY_DAYS 0 36500
 history_days="$RT_NUMBER"
-rt_flag MIRROR_HISTORY 1
+rt_flag MALRUNAR_RUSTY_TEAMS_MIRROR_HISTORY 1
 history="$RT_FLAG"
 if [ "$mirror" = 0 ]; then
     args+=(--no-mirror)

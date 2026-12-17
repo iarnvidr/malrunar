@@ -207,7 +207,7 @@ status=0
 out="$(run "${base[@]}" -e MALRUNAR_RUSTY_TEAMS_MIRROR=0 -e MALRUNAR_RUSTY_TEAMS_CALLS=0 -e MALRUNAR_RUSTY_TEAMS_AUDIO_INPUT=call_in "$full" $prefix/bin/start 2>&1)" || status=$?
 [ "$status" = 3 ] || fail "start with the mirror off and without a profile should exit 3, it exited $status"
 # The backend itself refuses a guard that is not on loopback.
-expect_status 2 '' run "${base[@]}" -e MALRUNAR_RUSTY_TEAMS_AUDIO_INPUT=call_in -e MALRUNAR_RUSTY_TEAMS_CALL_GUARD_URL=http://10.0.0.5:9/busy "$full" $prefix/bin/start
+expect_status 2 '' run "${base[@]}" -e MALRUNAR_RUSTY_TEAMS_AUDIO_INPUT=call_in -e MALRUNAR_RUSTY_TEAMS_CALL_GUARD_URL=http://guard.example.invalid:9/busy "$full" $prefix/bin/start
 
 echo '== the backend attached to a browser without a Teams tab answers /bridge/health behind the secret'
 run -v "$here:$prefix/test:ro" "$full" $prefix/test/e2e/health.sh || fail 'health test'
