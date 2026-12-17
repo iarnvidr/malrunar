@@ -12,10 +12,10 @@ names='g[i]nnungagap|rod[e]kors|r[e]d[ _-]?cross|[e]stho|[e]sben|\b[a]lice\b|t[a
 addresses='\b192\.168\.[0-9]+\.[0-9]+|\b10\.[0-9]+\.[0-9]+\.[0-9]+|\b172\.(1[6-9]|2[0-9]|3[01])\.[0-9]+\.[0-9]+|\b100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]+\.[0-9]+'
 status=0
 # rusty-teams/patches holds the Rust sources of a public upstream as patch files: its negative tests name the
-# private address 10.0.0.5 as an address that must be refused, which is the one line allowed here.
+# a private address as an address that must be refused (a 10.x example); only those lines are allowed here.
 if git grep -nIiE "$names|$addresses" -- . ':!LICENSE' | grep -vE '^rusty-teams/patches/[^:]*:[0-9]+:.*[^0-9.]10\.0\.0\.5[:/"]'; then status=1; fi
 # Private environment variable prefixes (upper case only: lower case call_ names are ordinary code). The patch
-# files of rusty-teams are Rust sources whose constants (CALL_FLAG, CALL_TRANSFERRED_NOTICE, ...) are not environment variables.
+# files of rusty-teams are Rust sources whose upper-case constants are not environment variables.
 if git grep -nIE '\bC[A]LL_[A-Z0-9_]+|\bR[K]_[A-Z0-9_]+' -- . ':!LICENSE' ':!rusty-teams/patches/*.patch'; then status=1; fi
 
 # Tenant and account data. These patterns do not name anyone: they match the SHAPES that real Microsoft
