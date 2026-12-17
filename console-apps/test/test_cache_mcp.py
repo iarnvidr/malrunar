@@ -387,7 +387,7 @@ class TransportTests(Case):
     def test_loopback_rule(self):
         for host in ("127.0.0.1", "::1", "[::1]", "localhost"):
             self.assertTrue(cache_mcp.is_loopback(host), host)
-        for host in ("0.0.0.0", "10.0.0.5", "example.org", "", None):
+        for host in ("0.0.0.0", "203.0.113.9", "example.org", "", None):
             self.assertFalse(cache_mcp.is_loopback(host), host)
         with self.assertRaises(SystemExit):
             cache_mcp.run_http(self.server, "0.0.0.0:9", "/mcp", None)
