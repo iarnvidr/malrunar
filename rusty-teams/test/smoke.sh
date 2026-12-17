@@ -77,7 +77,13 @@ grep -q 'web_app.js' "$work/out/web/index.html" || fail 'index.html does not loa
 grep -q 'web_app_bg.wasm' "$work/out/web/web_app.js" || fail 'web_app.js does not name its module'
 grep -q 'NotoColorEmoji.ttf' "$work/out/web/index.html" || fail 'index.html does not fetch the emoji font'
 # every file the page can fetch is there: no stray references to a file the bundle does not hold
-ls "$work/out/web" | grep -v '^index.html$\|^web_app.js$\|^web_app_bg.wasm\(\.br\|\.gz\)\?$\|^NotoColorEmoji.ttf$' && fail 'unexpected files in web/' || true
+for f in "$work/out/web"/* "$work/out/web"/.[!.]*; do
+    [ -e "$f" ] || continue
+    case "$(basename "$f")" in
+        index.html|web_app.js|web_app_bg.wasm|web_app_bg.wasm.br|web_app_bg.wasm.gz|NotoColorEmoji.ttf) ;;
+        *) fail "unexpected file in web/: $f" ;;
+    esac
+done
 grep -q 'Apache License' "$work/out/LICENSE" || fail 'LICENSE is not the Apache-2.0 text'
 grep -q 'MIT License' "$work/out/licenses/rusty-teams-LICENSE" || fail 'the upstream licence is not the MIT text'
 grep -Fq "at commit $upstream_commit (MIT)" "$work/out/SOURCE.txt" || fail 'SOURCE.txt does not name the pinned commit'
