@@ -39,7 +39,8 @@ ARG WASM_BINDGEN_SHA256
 ARG LIBWEBRTC_SHA256
 # Compilers and the development headers the call stack and the GPUI crates probe at build time (the list is the
 # one of upstream's own Linux CI: clang, mold, glib, fontconfig, alsa, pulse, va, xkbcommon, X11, wayland,
-# pipewire), plus git/unzip/brotli for this recipe, cmake/make/gcc for aws-lc and sqlite, llvm for llvm-ar (the
+# pipewire), libsqlite3 (the backend's mirror and history databases link the system library, which desktop-base
+# provides at run time: the smoke test checks with ldd), plus git/unzip/brotli for this recipe, cmake/make/gcc for aws-lc and sqlite, llvm for llvm-ar (the
 # wasm32 build of sqlite) and python3 for the licence listing.
 RUN --mount=type=bind,source=scripts,target=/scripts \
     . /scripts/apt-snapshot.sh; \
@@ -50,7 +51,7 @@ RUN --mount=type=bind,source=scripts,target=/scripts \
         clang llvm mold libclang-dev \
         libglib2.0-dev libfontconfig-dev libasound2-dev libpulse-dev libva-dev \
         libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libxcb1-dev libxext-dev libxfixes-dev \
-        libxdamage-dev libxrandr-dev libxcomposite-dev libwayland-dev libpipewire-0.3-dev; \
+        libxdamage-dev libxrandr-dev libxcomposite-dev libwayland-dev libpipewire-0.3-dev libsqlite3-dev; \
     malrunar_snapshot_disable
 # Rust from the official installers (no rustup, no network at build time after this layer), the wasm32 standard
 # library, wasm-bindgen's command line tool, and the WebRTC library the call engine links.
