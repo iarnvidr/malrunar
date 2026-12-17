@@ -1,0 +1,163 @@
+# console-apps
+
+Generic console code as a `FROM scratch` component: the server side of two alternative front ends that a
+host "console" (a Python aiohttp web application) can serve next to its own pages.
+
+| Module | What it is |
+|---|---|
+| `flectar.py` | Flectar Mail inside the console: the `/flectar/` bundle, the `/jmap/*` and `/.well-known/jmap` routes, `/api/flectar/*` (settings, status), the guard, the page-config object |
+| `flectar_jmap.py` | JMAP front for the console's own `/api/mail/*` routes (called over loopback) |
+| `flectar_caldav.py` | CalDAV face over the console's `/api/calendar/*` routes |
+| `flectar_mirror.py` | the server-side SQLite copy of the mailbox that Flectar reads, and the task that keeps it current |
+| `rteams.py` | Rusty Teams inside the console: the `/rteams/` bundle, `/api/rteams/*`, the allow-listed reverse proxy `/rteams/bridge/*` to the backend (see the `rusty-teams` component), the call guard |
+| `bundle_serve.py` | serving a hand-placed WebAssembly bundle: versions, validators, `.br`/`.gz` siblings |
+| `console_apps_host.py` | the seam to the host: settings, the host's names, origin, two mail reads, the call state |
+| `manifest.json` | every module with its sha256 and the host-interface version it needs |
+
+The code is loaded by the host as flat files (`import flectar`, `import rteams`, ...). The image holds only
+`/opt/malrunar/console-apps/` (the modules, `manifest.json`, `README.md`, `LICENSE`); a deployment takes the files from
+the image by digest and mounts them into the host's code directory next to, or over, the host's own copies. Nothing
+is rebuilt.
+
+## Dependencies
+
+- A host console: a Python 3 aiohttp application that provides the modules and calls listed under
+  [Host interface](#host-interface). The component does not carry or need any other component; it holds no
+  host code.
+- Python 3.9 or later and `aiohttp` (which brings `yarl`), as the host already has them. The component's tests run in the
+  bare pinned Ubuntu image with `python3` and `python3-aiohttp` from the root apt snapshot, and nothing else.
+- For Rusty Teams, the backend of the [`rusty-teams`](../rusty-teams/) component (or any process that speaks the same
+  `/bridge/*` routes) on loopback. Flectar Mail needs the host's mail routes and a Flectar bundle placed by hand.
+
+## Host interface
+
+Host interface version: 1 (`console_apps_host.INTERFACE_VERSION`; `manifest.json` names it per module). It is the
+interface of the host console as released at the commit the component was made drop-in compatible with; a host
+that offers more (see "Optional") is used when the offer is there.
+
+### Python modules the host provides (flat imports, imported when the component's module is)
+
+| Module | Name | Signature / type | Behaviour relied on |
+|---|---|---|---|
+| `users` | `DEFAULT_USER` | `str` | the owner: the only user who may use Flectar and Rusty Teams; the owner's files are directly in the state directory |
+| `users` | `request_user(request)` | `-> str \| None` | the user a request belongs to, from the `Remote-User` header; `None` for a user the host does not know |
+| `users` | `user_dir(state_dir, user)` | `-> pathlib.Path` | the state directory of a user (`state_dir` itself for the owner) |
+| `pwa` | `STATE` | `web.AppKey` | `app[pwa.STATE].origin` (`str`, no trailing slash) is the console's canonical origin, when the host's pwa service is registered |
+| `pwa` | `CSRF_VALUE` | `str` `"<tag>-pwa"` | only used (with `mail.CSRF_VALUE`) to learn `<tag>` |
+| `mail` | `CLIENT` | `web.AppKey` | `app[mail.CLIENT]` is the mail client object (below) when mail is enabled; no mirror starts without it |
+| `mail` | client `await call(tool, arguments, timeout=...)` | `-> list \| dict` | `listFolders` (`[]` of `name, path, type, accountId, totalMessages, unreadMessages, depth`), `listAccounts` (`[]` of `id, name, type, identities`), `getRecentMessages` (arguments `folderPath, daysBack, maxResults, offset, includeSubfolders, unreadOnly, flaggedOnly`; a `dict` of `messages, totalMatches, offset, limit, hasMore`, or a plain list) |
+| `mail` | client `accounts` | `list`, assignable | the account list, filled on first use from `listAccounts` |
+| `mail` | `MailError` | `Exception`, takes a message | raised by the client |
+| `mail` | `signed_out()` | `-> str \| None` | when the sign-in lapsed (text), `None` while signed in |
+| `mail` | `CSRF_VALUE` | `str` `"<tag>-mail"` | the `X-Requested-With` value the `/api/mail/*` routes want on writes; `<tag>` is the host's name for itself |
+| `mail` | `ALL_TIME_DAYS` | `int`, optional | the `daysBack` that means "everything" (36500 when absent) |
+| `teams` | `CSRF_VALUE` | `str` `"<tag>-teams"` | the `X-Requested-With` value the `/api/calendar/*` routes want |
+
+`<tag>` is derived from these constants; the JMAP account id, the prefix of the synthetic shared-account mailbox ids,
+the class name of the plain-text wrapper in message documents (`<tag>-text`) and the values of the component's own
+`X-Requested-With` headers (`<tag>-flectar`, `<tag>-rteams`) are built from it, so a client or a saved mirror made earlier
+by the host's own copy of the code stays valid.
+
+Optional, used when present: `mail.folders_data(client)` and `mail.list_messages(client, folder, offset, limit, unread,
+flagged)` (coroutines; the host's own, used directly instead of the component's version); for the call guard the modules
+`teams_call` (`CLIENT`, an `AppKey`, and `get_state(app, owner)`, a coroutine answering a `dict` with `available` and `state`)
+and `teams_media` (`CALL_STATES`, the set of the states in which a call is going on), imported only when the guard is asked.
+
+### What the host's `app.py` calls (and nothing else)
+
+```python
+flectar.enabled() -> bool                       flectar.register(app, state_dir, port)    # port: the console's own, for loopback calls
+flectar.page_config(request) -> dict            # app's page config key "flectar"
+rteams.enabled() -> bool                        rteams.register(app, state_dir)
+rteams.page_config(request) -> dict             # app's page config key "rteams"
+```
+
+`register()` must run before the application starts (it adds middlewares, startup and cleanup hooks and routes).
+`flectar.register()` is called only when the mail routes are registered. The signatures and return shapes are those of
+the released host code. The page-config objects keep their keys (`available`, `mail`/`calendar` or `teams`) and add
+`bundle` (`{"version": "<12 hex>"}` or `null`; the bundle's assets are at `/flectar/v/<version>/` and
+`/rteams/v/<version>/`) and, for Flectar, `status` (`{"readOnly": bool, "reason": str|null}`). A front end that does not know
+the new keys ignores them. The same status, with `since`, `mirror` and `bundle`, is at `GET /api/flectar/status`.
+
+### HTTP the host serves, called by the bridge over loopback
+
+With `Remote-User: <owner>` and (on writes) `X-Requested-With: <mail or calendar value>`:
+`GET /api/mail/folders`, `GET /api/mail/messages?folder=&offset=&limit=`, `GET /api/mail/message?folder=&id=&remote=1`,
+`GET /api/mail/search?q=&offset=&limit=&body=1`, `GET /api/mail/attachment?folder=&id=&part=&download=1`,
+`POST /api/mail/drafts`, `POST /api/mail/send`, `POST /api/mail/messages/update`, `POST /api/mail/messages/delete`,
+`GET /api/calendar/status`, `GET /api/calendar/events?start=&end=`, `POST /api/calendar/events`,
+`POST /api/calendar/events/<id>/update`, `POST /api/calendar/events/<id>/delete`.
+
+### Middleware order
+
+The host's own authentication middleware runs before the component's guards (it is first in the application's list). It
+must let a request with an owner `Remote-User` header through. `GET /api/rteams/call-guard` passes through the
+component's guard without an owner check (it answers loopback requests only, see below), but not through a host
+authentication middleware that wants a user: the backend must send the owner's `Remote-User` header with it.
+
+## Re-implemented inside the component (so the host needs no change)
+
+- `console_apps_host.folders_data(client)` and `list_messages(client, folder, offset, limit, unread, flagged)`: what the
+  mirror's refresher reads, built on `client.call(...)` and `mail.signed_out()`, with the same answers as the host's
+  `/api/mail/folders` and `/api/mail/messages` routes. A host that has functions of these names uses them.
+- The Flectar status and bundle versions in the existing `flectar` and `rteams` page-config objects and at
+  `/api/flectar/status`, in place of new keys in the host's `app.py`.
+- `GET /api/rteams/call-guard`, the Rusty Teams offline answers and the new bridge routes (below).
+
+## Settings
+
+Every setting is `MALRUNAR_CONSOLE_APPS_<NAME>`. A host that already configures the modules through variables of its own
+(a fixed prefix in front of the same `<NAME>`) keeps working: give the prefix in `MALRUNAR_CONSOLE_APPS_ENV_PREFIX`
+(the empty string turns it off), or leave it unset and the prefix is found when exactly one prefix stands in front of
+a known name among the environment variables. Both are read; `MALRUNAR_CONSOLE_APPS_<NAME>` wins.
+
+| `<NAME>` | Default | Meaning |
+|---|---|---|
+| `FLECTAR` | off | `1` registers Flectar Mail (the host also needs its mail routes) |
+| `FLECTAR_DIR` | `<state>/flectar-bundle` | folder with `index.html`, `flectar_browser.js`, `flectar_browser_bg.wasm`, `source.tar.gz` |
+| `FLECTAR_MIRROR` | `1` | `0` turns the mailbox mirror off (live reads) |
+| `RTEAMS` | off | `1` registers Rusty Teams |
+| `RTEAMS_DIR` | `<state>/rteams-bundle` | folder with `index.html`, `web_app.js`, `web_app_bg.wasm`, `NotoColorEmoji.ttf` (each optionally with `.br`/`.gz`) |
+| `RTEAMS_BACKEND_URL` | `http://127.0.0.1:18395` | the backend, on loopback |
+| `RTEAMS_BACKEND_TOKEN` | none | sent as `X-Bridge-Token`; popped from the environment when `rteams` is imported; without it every bridge route answers 503 |
+| `RTEAMS_SNAPSHOT_DIR` | `<state>/rteams-backend/data/snapshot` | where the backend keeps `meta.json` and `home.sqlite3.br` |
+| `PWA_ORIGIN` | none | the canonical origin when the host's pwa service holds none; with none anywhere, the scheme and host the request arrived on (`X-Forwarded-Proto` honoured) |
+
+There is no default origin. `<state>` is the console's state directory as given to `register()`; with the state mounted at
+`<root>`, a console state directory of `<root>/console` puts the backend's snapshot at
+`<root>/console/rteams-backend/data/snapshot/`.
+
+## Rusty Teams routes
+
+The proxy answers only the routes of an allow-list; anything else is a 404. Besides the original ones
+(`GET health`, `POST request`, `POST script`, the realtime and call command routes, `GET call/events`):
+
+| Route | Behaviour |
+|---|---|
+| `GET snapshot/meta` | JSON, passed through; with the backend unreachable or answering 5xx, `meta.json` from the snapshot folder |
+| `GET snapshot` | the backend's binary snapshot as it is (`Content-Encoding`, `ETag`, `Content-Type`, `Cache-Control` kept; `If-None-Match` and `Accept-Encoding` forwarded, a 304 passed on). With the backend unreachable or answering 5xx: `home.sqlite3.br` from the snapshot folder with `Content-Encoding: br`, an `ETag` (from `meta.json` `etag`, else made from its size and `meta.json`), `If-None-Match` honoured, `X-Snapshot-Source: disk`; only when `meta.json`'s `bytes` equals the body's length, else 503 |
+| `GET call/state` | JSON, passed through |
+| `GET call/video/<stream>` | one JPEG frame; `If-None-Match` forwarded, `ETag` kept; statuses 200, 204, 304 and 404 are the backend's, anything else is a 502/503 here. The stream id may be percent-encoded once and contains only letters, digits and `. _ : @ = + -` with `/` between non-empty segments (at most 200 characters); it is sent to the backend as one fully escaped path segment, so it cannot leave the route. Anything else is a 404 and never reaches the backend. No query is forwarded |
+| `GET health` | with the backend unreachable or answering 5xx: status 200 with `{"ok":false,"protocol":1,"session":"backend down","signedIn":false,"calls":false,"mirrorSyncedAt":<...>}`; `mirrorSyncedAt` is the first of `mirrorSyncedAt`, `syncedAt`, `synced_at`, `updatedAt` in `meta.json` that is a string or number, else `null` |
+
+`GET /api/rteams/call-guard` answers `{"busy": bool, "reason": "..."}` for the backend. `busy` is true when the host's call
+state is one of `teams_media.CALL_STATES` (`prejoin`, `incoming`, `ringing`, `connecting`, `connected` when the host has no
+such set) for the owner. When the host has no call support, or its answer cannot be read, it is `{"busy": false}` with
+the reason; that is a limitation of what the released host exposes, and the backend must treat "not busy" as "not known to be
+busy". It answers only a request that arrived from a loopback address, with a loopback `Host`, and without
+`Forwarded`, `X-Forwarded-*`, `X-Real-IP`, `Via` or similar headers; everything else gets a 403.
+
+## Files for a deployment
+
+Take `/opt/malrunar/console-apps/*.py` from the image and mount them into the host's code directory. The
+host's own copies of `flectar.py`, `flectar_jmap.py`, `flectar_caldav.py` and `rteams.py` are replaced; `flectar_mirror.py`,
+`bundle_serve.py` and `console_apps_host.py` are added. Mount all seven (they import each other by flat name).
+`manifest.json` lists them with their hashes.
+
+## Test
+
+`test/smoke.sh <image-ref>` (run by `scripts/smoke.sh console-apps`) checks the file list, builds a throwaway consumer
+(pinned Ubuntu, `python3`, `python3-aiohttp`, the component) and runs the unit tests in it with the stand-in host modules
+of `test/fakehost/` (written from the interface above; no host code). Locally, with `aiohttp` installed:
+`python3 -m unittest discover -s console-apps/test`. `python3 console-apps/scripts/manifest.py` rewrites
+`manifest.json` after a change (a test checks it).

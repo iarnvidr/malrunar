@@ -40,6 +40,7 @@ BUILD_GROUPS = (
     ("guacamole-tunnel",),
     ("tail-browser-mcp",),
     ("office-convert",),
+    ("console-apps",),
     ("node",),
     ("devops-service",),
     ("paseo-runtime",),

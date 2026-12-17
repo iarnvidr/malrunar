@@ -1,0 +1,42 @@
+{
+  "component": "console-apps",
+  "version": "0.1.0",
+  "hostInterface": 1,
+  "files": [
+    {
+      "name": "flectar.py",
+      "sha256": "cd270af5339df481ceccb9bcd3ba522643c5b915595b39d9e57157df052e36af",
+      "hostInterface": 1
+    },
+    {
+      "name": "flectar_jmap.py",
+      "sha256": "a010dbf5211a73c01b703d5d7c0ed5b16d90e2e749a08b12bc1c2e2a5a42f4e9",
+      "hostInterface": 1
+    },
+    {
+      "name": "flectar_caldav.py",
+      "sha256": "5c3965c873861e456463a03fef23623870f5d00bd5e3e8a720b6f1126021de83",
+      "hostInterface": 1
+    },
+    {
+      "name": "flectar_mirror.py",
+      "sha256": "ef4293e8613cb94d8e7d0882b8512db56b6d3809a130f3bae989b414b17b2597",
+      "hostInterface": 1
+    },
+    {
+      "name": "rteams.py",
+      "sha256": "c6b738350699cc76517b7051db57681de8a113f5049941c0c585e8434e1d122d",
+      "hostInterface": 1
+    },
+    {
+      "name": "bundle_serve.py",
+      "sha256": "f4542373085eaa07234b49ae579fcc900f12512e1f32b4c3d4541073974dfcce",
+      "hostInterface": 1
+    },
+    {
+      "name": "console_apps_host.py",
+      "sha256": "f21fe3173bd22ff42c8012079f6a13da49bee9ea53a2513e43bb9558c8827e10",
+      "hostInterface": 1
+    }
+  ]
+}
