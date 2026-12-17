@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# One-time sign-in: opens the managed browser in a visible window, waits until the Teams page is signed in,
+# and exits. The profile it fills is the one `start` runs headless afterwards. Needs a display (DISPLAY or
+# WAYLAND_DISPLAY) and the same user as `start`. See ../README.md.
+set -euo pipefail
+
+self="$(readlink -f "${BASH_SOURCE[0]}")"
+RT_ROOT="$(cd "$(dirname "$self")/.." && pwd)"
+export RT_ROOT
+# shellcheck source=../lib/common.sh
+. "$RT_ROOT/lib/common.sh"
+
+rt_require_backend
+if [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
+    rt_die "$RT_EX_CONFIG" 'no display: the sign-in opens a visible browser window, so DISPLAY (or WAYLAND_DISPLAY) must name a running desktop session'
+fi
+rt_drop_privileges "$self" "$@"
+rt_load_common_settings
+rt_browser_args
+
+args=("${RT_BROWSER_ARGS[@]}" --sign-in)
+if [ -n "${MALRUNAR_RUSTY_TEAMS_SIGN_IN_TIMEOUT:-}" ]; then
+    case "$MALRUNAR_RUSTY_TEAMS_SIGN_IN_TIMEOUT" in ''|*[!0-9]*) rt_die "$RT_EX_CONFIG" "MALRUNAR_RUSTY_TEAMS_SIGN_IN_TIMEOUT='$MALRUNAR_RUSTY_TEAMS_SIGN_IN_TIMEOUT' is not a number of seconds" ;; esac
+    args+=(--sign-in-timeout "$MALRUNAR_RUSTY_TEAMS_SIGN_IN_TIMEOUT")
+fi
+rt_clean_environment
+unset MALRUNAR_RUSTY_TEAMS_TOKEN
+mkdir -p "$RT_DATA_DIR"
+exec "$RT_BACKEND" "${args[@]}"

@@ -1,0 +1,513 @@
+diff --git a/crates/web-app/Cargo.toml b/crates/web-app/Cargo.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..7d80089c6bec93624b0923d9213bc64e47ffc3cf
+--- /dev/null
++++ b/crates/web-app/Cargo.toml
+@@ -0,0 +1,14 @@
++[package]
++name = "web-app"
++edition.workspace = true
++version.workspace = true
++license.workspace = true
++publish.workspace = true
++
++[lib]
++crate-type = ["cdylib", "rlib"]
++
++[target.'cfg(target_arch = "wasm32")'.dependencies]
++app.workspace = true
++wasm-bindgen = "=0.2.129"
++js-sys = "0.3"
+diff --git a/crates/web-app/build.sh b/crates/web-app/build.sh
+new file mode 100755
+index 0000000000000000000000000000000000000000..e47a95521eeb6d58b5f1d3ffcd61cba15d366bd1
+--- /dev/null
++++ b/crates/web-app/build.sh
+@@ -0,0 +1,34 @@
++#!/bin/sh
++set -eu
++cd "$(dirname "$0")/../.."
++# wasm_thread (via gpui-pre-web default feature) uses a nightly feature gate; stable accepts it for that crate only
++export RUSTC_BOOTSTRAP=wasm_thread
++# The final link needs a real ar on macOS, or sqlite links empty.
++if [ "$(uname)" = "Darwin" ] && [ -z "${AR_wasm32_unknown_unknown:-}" ]; then
++  AR_wasm32_unknown_unknown="$(find "$(rustc --print sysroot)" -name llvm-ar -type f | head -n 1)"
++  export AR_wasm32_unknown_unknown
++fi
++# `release-wasm` (see the workspace Cargo.toml) is the size-leaning profile; PROFILE=release builds
++# the faster native-like one.
++profile="${PROFILE:-release-wasm}"
++cargo build -p web-app --target wasm32-unknown-unknown --profile "$profile"
++out=crates/web-app/dist
++rm -rf "$out"
++mkdir -p "$out"
++wasm-bindgen --target web --out-dir "$out" target/wasm32-unknown-unknown/$profile/web_app.wasm
++cp crates/web-app/index.html "$out/"
++# The colour emoji face is fetched by the page after start (same origin, next to the bundle).
++cp crates/app/assets/fonts/NotoColorEmoji.ttf "$out/"
++wasm="$out/web_app_bg.wasm"
++# WASM_OPT=1 runs Binaryen. Off by default: it takes 4.5 MB off the raw file (33.9 -> 29.3 MB) but
++# the brotli transfer grows (7.38 -> 7.78 MB). Only the features the module uses are enabled:
++# `--all-features` also turns on compact imports, which browsers reject.
++if [ "${WASM_OPT:-0}" = 1 ] && command -v wasm-opt >/dev/null 2>&1; then
++  wasm-opt -Oz --enable-bulk-memory --enable-sign-ext --enable-mutable-globals \
++    --enable-nontrapping-float-to-int --enable-multivalue --enable-reference-types --enable-threads \
++    "$wasm" -o "$wasm.opt"
++  mv "$wasm.opt" "$wasm"
++fi
++gzip -9 -k -f "$wasm"
++brotli -q 11 -k -f "$wasm"
++ls -l "$wasm" "$wasm.gz" "$wasm.br"
+diff --git a/crates/web-app/dev/embed_test.html b/crates/web-app/dev/embed_test.html
+new file mode 100644
+index 0000000000000000000000000000000000000000..8779ba63b2958c992835433af3f52ec5bcaddf62
+--- /dev/null
++++ b/crates/web-app/dev/embed_test.html
+@@ -0,0 +1,14 @@
++<!doctype html>
++<meta charset="utf-8"><title>host page</title>
++<style>html,body{margin:0;height:100%}iframe{border:0;width:100%;height:100%}</style>
++<iframe id="app" src="./index.html?fresh"></iframe>
++<script>
++// Host-page example and test: waits for the app's ready message, then asks for the calendar.
++window.__log = [];
++addEventListener('message', event => {
++  if (event.origin !== location.origin) return;
++  window.__log.push(event.data);
++  if (event.data?.type === 'rusty-teams-ready')
++    setTimeout(() => document.getElementById('app').contentWindow.postMessage({ type: 'rusty-teams-view', view: 'calendar' }, location.origin), 70000);
++});
++</script>
+diff --git a/crates/web-app/dev/fake_bridge.py b/crates/web-app/dev/fake_bridge.py
+new file mode 100755
+index 0000000000000000000000000000000000000000..91268260b1bd447aa4ba61fd6ab9fb5c4f0c2920
+--- /dev/null
++++ b/crates/web-app/dev/fake_bridge.py
+@@ -0,0 +1,78 @@
++#!/usr/bin/env python3
++"""Local fake bridge for a smoke test only: serves dist/ and fails every upstream request.
++
++POST /bridge/request            -> 200 {"status": 503, "body": "", "retryAfter": null}
++POST /bridge/call/command       -> 200 "Ok" (nothing is ever started)
++GET  /bridge/call/events        -> an empty Server-Sent Events stream (comments only)
++Everything else is a static file from ../dist. Binds 127.0.0.1 on the first free port above 28500
++(or the port given as the first argument). No real network, no accounts.
++"""
++import functools
++import http.server
++import json
++import pathlib
++import socket
++import sys
++import time
++
++DIST = pathlib.Path(__file__).resolve().parent.parent / "dist"
++
++
++class Handler(http.server.SimpleHTTPRequestHandler):
++    extensions_map = {**http.server.SimpleHTTPRequestHandler.extensions_map, ".wasm": "application/wasm", ".js": "text/javascript"}
++
++    def _json(self, payload):
++        data = json.dumps(payload).encode()
++        self.send_response(200)
++        self.send_header("Content-Type", "application/json")
++        self.send_header("Content-Length", str(len(data)))
++        self.end_headers()
++        self.wfile.write(data)
++
++    def do_POST(self):
++        length = int(self.headers.get("Content-Length") or 0)
++        self.rfile.read(length)
++        path = self.path.split("?")[0]
++        if path == "/bridge/request":
++            self._json({"status": 503, "body": "", "retryAfter": None})
++        elif path.startswith("/bridge/call/"):
++            self._json("Ok")
++        else:
++            self.send_error(404)
++
++    def do_GET(self):
++        if self.path.split("?")[0] == "/bridge/call/events":
++            self.send_response(200)
++            self.send_header("Content-Type", "text/event-stream")
++            self.send_header("Cache-Control", "no-cache")
++            self.end_headers()
++            try:
++                while True:
++                    self.wfile.write(b": keep-alive\n\n")
++                    self.wfile.flush()
++                    time.sleep(5)
++            except (BrokenPipeError, ConnectionResetError):
++                pass
++            return
++        super().do_GET()
++
++
++def free_port(start=28501):
++    for port in range(start, start + 200):
++        with socket.socket() as probe:
++            if probe.connect_ex(("127.0.0.1", port)) != 0:
++                return port
++    raise SystemExit("no free port")
++
++
++def main():
++    port = int(sys.argv[1]) if len(sys.argv) > 1 else free_port()
++    handler = functools.partial(Handler, directory=str(DIST))
++    server = http.server.ThreadingHTTPServer(("127.0.0.1", port), handler)
++    server.daemon_threads = True
++    print(f"fake bridge on http://127.0.0.1:{port}/", flush=True)
++    server.serve_forever()
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/crates/web-app/dev/gen_icons.py b/crates/web-app/dev/gen_icons.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..610327e3df63d9687c7761f4a4dc5f3d25c46587
+--- /dev/null
++++ b/crates/web-app/dev/gen_icons.py
+@@ -0,0 +1,45 @@
++#!/usr/bin/env python3
++"""Regenerates crates/app-base/src/web_icons.rs: the Lucide icons the browser build embeds.
++
++Scans the workspace and vendored gpui-component for `IconName::X` and "icons/x.svg" uses, adds the
++component defaults, and drops icons AppAssets already serves from its Material symbols.
++Run from the repository root: python3 crates/web-app/dev/gen_icons.py
++"""
++import glob, os, re, sys
++
++kit = sorted(glob.glob(os.path.expanduser("~/.cargo/registry/src/*/gpui-kit-assets-0.7.1")))[0]
++catalog = {}
++for f in os.listdir(f"{kit}/assets/icons"):
++    if f.endswith(".svg"):
++        stem = f[:-4]
++        variant = "".join(p[0].upper() + p[1:].lower() for p in re.split(r"[-_.]", stem) if p)
++        catalog[variant] = f"icons/{stem}.svg"
++by_path = {p: v for v, p in catalog.items()}
++used = set()
++for root in ("crates", "vendor/gpui-component/src"):
++    for path in glob.glob(f"{root}/**/*.rs", recursive=True):
++        if "/web-app/" in path:
++            continue
++        text = open(path).read()
++        used.update(re.findall(r"IconName::([A-Za-z0-9]+)", text))
++        for p in re.findall(r"icons/[A-Za-z0-9_.-]+\.svg", text):
++            if p in by_path:
++                used.add(by_path[p])
++for line in open(f"{kit}/default-icons.txt"):
++    if line.strip():
++        used.add(by_path[line.strip()])
++src = open("crates/app-base/src/assets.rs").read()
++mapped = set(re.findall(r'"(icons/[^"]+\.svg)",?\s*"symbols/', src))
++missing = sorted(u for u in used if u not in catalog)
++if missing:
++    print("not in catalog (ignored):", missing, file=sys.stderr)
++chosen = sorted(v for v in used if v in catalog and catalog[v] not in mapped)
++out = ["// @generated by crates/web-app/dev/gen_icons.py. Do not edit by hand.",
++       "//! The Lucide icons the browser build embeds. The toolkit's own wasm source downloads icons from a",
++       "//! CDN, which the page may not reach, so every icon the app uses is compiled in instead.",
++       "",
++       "gpui_kit::assets::icon_assets!(pub WebIcons, ["]
++out += [f"    {v}," for v in chosen]
++out.append("]);")
++open("crates/app-base/src/web_icons.rs", "w").write("\n".join(out) + "\n")
++print(len(chosen), "icons")
+diff --git a/crates/web-app/index.html b/crates/web-app/index.html
+new file mode 100644
+index 0000000000000000000000000000000000000000..4db198bb905caed943e0fcd159bb66bbfb40d4c0
+--- /dev/null
++++ b/crates/web-app/index.html
+@@ -0,0 +1,107 @@
++<!doctype html>
++<html lang="en"><head><meta charset="utf-8">
++<link rel="icon" href="data:,">
++<meta name="viewport" content="width=device-width, initial-scale=1">
++<title>Teams</title>
++<style>html,body{margin:0;height:100%;overflow:hidden;background:#fff}</style></head>
++<body>
++<script type="module">
++import init, { restore_snapshot, open_app, store_changes, take_snapshot, show_view, add_emoji_font } from "./web_app.js";
++
++// Everything the page fetches is same-origin and relative to this file: no CDN, no third party.
++const embedded = window.parent !== window;
++if (embedded) document.documentElement.classList.add('embedded');
++window.__rtReady = false;
++
++// A host page can ask for a main view ("chat", "calendar", "calls"). A request that comes before
++// the app is up waits.
++let started = false, wanted = null;
++addEventListener('message', event => {
++  if (event.origin !== location.origin || event.data?.type !== 'rusty-teams-view') return;
++  if (started) show_view(String(event.data.view)); else wanted = String(event.data.view);
++});
++
++// The local database (`cache.sqlite3`) lives in memory in the page. It is kept in IndexedDB: put
++// back before the app starts, saved a moment after writes settle and when the page is hidden.
++// `?fresh` starts from an empty profile (and forgets the saved one).
++const idb = new Promise((resolve, reject) => {
++  const open = indexedDB.open('rusty-teams-store', 1);
++  open.onupgradeneeded = () => open.result.createObjectStore('kv');
++  open.onsuccess = () => resolve(open.result);
++  open.onerror = () => reject(open.error);
++});
++const done = request => new Promise((resolve, reject) => {
++  request.onsuccess = () => resolve(request.result);
++  request.onerror = () => reject(request.error);
++});
++async function loadSaved() {
++  const db = await idb;
++  const store = db.transaction('kv', 'readwrite').objectStore('kv');
++  if (new URLSearchParams(location.search).has('fresh')) { await done(store.clear()); return []; }
++  const [keys, values] = await Promise.all([done(store.getAllKeys()), done(store.getAll())]);
++  return keys.map((key, i) => [key, values[i]]);
++}
++let saving = false;
++async function save() {
++  if (saving) return;
++  saving = true;
++  try {
++    const [changed, present] = take_snapshot();
++    if (changed.length === 0) return;
++    const db = await idb;
++    const tx = db.transaction('kv', 'readwrite');
++    const store = tx.objectStore('kv');
++    for (const [key, bytes] of changed) store.put(bytes, key);
++    const keep = new Set(present);
++    for (const key of await done(store.getAllKeys())) if (!keep.has(key)) store.delete(key);
++    await new Promise((resolve, reject) => { tx.oncomplete = resolve; tx.onerror = () => reject(tx.error); });
++  } catch (error) {
++    console.warn('Saving the local database failed', error);
++  } finally {
++    saving = false;
++  }
++}
++// Debounce: save once the writes have been quiet for 1.5 s, but at the latest 10 s after the
++// first unsaved one. A slow sweep (30 s) catches databases the counter does not cover.
++function watchWrites() {
++  let seen = store_changes(), firstDirty = 0, lastChange = 0, lastSave = Date.now();
++  setInterval(() => {
++    const now = Date.now(), count = store_changes();
++    if (count !== seen) { seen = count; lastChange = now; if (!firstDirty) firstDirty = now; }
++    const due = firstDirty && (now - lastChange >= 1500 || now - firstDirty >= 10000);
++    if (due || now - lastSave >= 30000) { firstDirty = 0; lastSave = now; save(); }
++  }, 500);
++  addEventListener('pagehide', save);
++  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') save(); });
++}
++
++// The colour emoji face is 11 MB, so it is not part of the wasm: it is fetched after the app is up.
++async function loadEmojiFont() {
++  try {
++    const response = await fetch('./NotoColorEmoji.ttf');
++    if (response.ok) add_emoji_font(new Uint8Array(await response.arrayBuffer()));
++  } catch (error) {
++    console.warn('Emoji font not loaded', error);
++  }
++}
++
++function ready() {
++  window.__rtReady = true;
++  if (embedded) parent.postMessage({ type: 'rusty-teams-ready' }, location.origin);
++}
++
++try {
++  // A Response (not bytes) lets the browser stream-compile and cache the compiled module.
++  await init({ module_or_path: fetch(new URL("./web_app_bg.wasm", import.meta.url)) });
++  try { const saved = await loadSaved(); restore_snapshot(saved); console.info(`Restored ${saved.length} saved database(s) from IndexedDB`); } catch (error) { console.warn('Could not restore the saved database', error); }
++  started = true;
++  if (wanted) show_view(wanted);
++  watchWrites();
++  loadEmojiFont();
++  open_app(ready);
++} catch (error) {
++  // Winit hands control to the browser event loop with this exception.
++  if (!String(error).includes('Using exceptions for control flow')) console.error(error);
++}
++</script>
++</body></html>
+diff --git a/crates/web-app/src/lib.rs b/crates/web-app/src/lib.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1ad61b94f94bd9fcbb7cc4495b84ad7df0fedb20
+--- /dev/null
++++ b/crates/web-app/src/lib.rs
+@@ -0,0 +1,60 @@
++//! Browser entry point: opens the app's main window on a canvas through the web platform.
++//!
++//! The page (`index.html`) drives it: it restores the saved databases with `restore_snapshot`,
++//! calls `open_app`, then polls `store_changes`/`take_snapshot` to save to IndexedDB.
++#![cfg(target_arch = "wasm32")]
++
++use js_sys::{Array, Function, Uint8Array};
++use wasm_bindgen::prelude::*;
++
++/// Puts saved databases back. `entries` is an array of `[name, Uint8Array]`. Call it before
++/// `open_app`.
++#[wasm_bindgen]
++pub fn restore_snapshot(entries: &Array) {
++    for entry in entries.iter() {
++        let entry: Array = entry.unchecked_into();
++        let (Some(name), bytes) = (entry.get(0).as_string(), Uint8Array::new(&entry.get(1))) else {
++            continue;
++        };
++        app::web_entry::restore_database(&name, &bytes.to_vec());
++    }
++}
++
++/// Opens the app's main window. `ready` is called once, after the first frame is drawn.
++#[wasm_bindgen]
++pub fn open_app(ready: Function) {
++    app::web_entry::start(move || {
++        let _ = ready.call0(&JsValue::NULL);
++    });
++}
++
++/// A number that changes whenever the main database was written to.
++#[wasm_bindgen]
++pub fn store_changes() -> f64 {
++    app::web_entry::change_count() as f64
++}
++
++/// `[changed, present]`: `changed` is an array of `[name, Uint8Array]` for databases whose bytes
++/// differ from the last call, `present` the names of every database.
++#[wasm_bindgen]
++pub fn take_snapshot() -> Array {
++    let (changed, present) = app::web_entry::take_snapshot();
++    let changed: Array = changed
++        .into_iter()
++        .map(|(name, bytes)| Array::of2(&JsValue::from_str(&name), &Uint8Array::from(bytes.as_slice())))
++        .collect();
++    let present: Array = present.iter().map(|name| JsValue::from_str(name)).collect();
++    Array::of2(&changed, &present)
++}
++
++/// Switches the main view: `"chat"`, `"calendar"` or `"calls"`.
++#[wasm_bindgen]
++pub fn show_view(view: &str) {
++    app::web_entry::show_view(view);
++}
++
++/// Adds the colour emoji face, fetched by the page after start.
++#[wasm_bindgen]
++pub fn add_emoji_font(bytes: Vec<u8>) {
++    app::web_entry::add_emoji_font(bytes);
++}
+diff --git a/crates/web-shell/Cargo.toml b/crates/web-shell/Cargo.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..531e9fedc59f165d335cbb84b51b074acc43af39
+--- /dev/null
++++ b/crates/web-shell/Cargo.toml
+@@ -0,0 +1,13 @@
++[package]
++name = "web-shell"
++edition.workspace = true
++version.workspace = true
++license.workspace = true
++publish.workspace = true
++
++[lib]
++crate-type = ["cdylib", "rlib"]
++
++[target.'cfg(target_arch = "wasm32")'.dependencies]
++gpui-kit.workspace = true
++wasm-bindgen = "=0.2.129"
+diff --git a/crates/web-shell/build.sh b/crates/web-shell/build.sh
+new file mode 100755
+index 0000000000000000000000000000000000000000..a20a96cc81880b5b772252997abfd1cb51adfa65
+--- /dev/null
++++ b/crates/web-shell/build.sh
+@@ -0,0 +1,9 @@
++#!/bin/sh
++set -eu
++cd "$(dirname "$0")/../.."
++# wasm_thread (via gpui-pre-web default feature) uses a nightly feature gate; stable accepts it for that crate only
++RUSTC_BOOTSTRAP=wasm_thread cargo build -p web-shell --target wasm32-unknown-unknown --release
++rm -rf crates/web-shell/dist
++mkdir -p crates/web-shell/dist
++wasm-bindgen --target web --out-dir crates/web-shell/dist target/wasm32-unknown-unknown/release/web_shell.wasm
++cp crates/web-shell/index.html crates/web-shell/dist/
+diff --git a/crates/web-shell/index.html b/crates/web-shell/index.html
+new file mode 100644
+index 0000000000000000000000000000000000000000..6d0d10eb1e759c7980fe2abcf2aadc6a0001535b
+--- /dev/null
++++ b/crates/web-shell/index.html
+@@ -0,0 +1,9 @@
++<!doctype html>
++<html><head><meta charset="utf-8"><title>web-shell</title>
++<style>html,body{margin:0;height:100%}</style></head>
++<body>
++<script type="module">
++import init from "./web_shell.js";
++await init();
++</script>
++</body></html>
+diff --git a/crates/web-shell/src/lib.rs b/crates/web-shell/src/lib.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b1a50855b5c40f4ad7a687b2d70fc4e53f38f40c
+--- /dev/null
++++ b/crates/web-shell/src/lib.rs
+@@ -0,0 +1,64 @@
++//! Browser entry point: opens one GPUI window on a canvas through the web platform.
++#![cfg(target_arch = "wasm32")]
++
++use gpui_kit::component::button::Button;
++use gpui_kit::component::input::{Input, InputState};
++use gpui_kit::*;
++use wasm_bindgen::prelude::*;
++
++const FONT_FAMILY: &str = "Google Sans Flex";
++const FONT_FILES: [&[u8]; 2] = [
++    include_bytes!("../../app/assets/fonts/GoogleSansFlex-Regular.ttf"),
++    include_bytes!("../../app/assets/fonts/GoogleSansFlex-Bold.ttf"),
++];
++
++struct Demo {
++    count: u32,
++    input: Entity<InputState>,
++}
++
++impl Render for Demo {
++    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
++        div()
++            .size_full()
++            .font_family(FONT_FAMILY)
++            .flex()
++            .flex_col()
++            .gap_3()
++            .p_6()
++            .bg(rgb(0xffffff))
++            .text_color(rgb(0x111111))
++            .child("gpui-kit on the web")
++            .child(format!("Clicked {} times", self.count))
++            .child(
++                Button::new("count")
++                    .label("Count up")
++                    .on_click(cx.listener(|this, _, _, cx| {
++                        this.count += 1;
++                        cx.notify();
++                    })),
++            )
++            .child(Input::new(&self.input))
++    }
++}
++
++#[wasm_bindgen(start)]
++pub fn start() {
++    gpui_kit::platform::web_init();
++    gpui_kit::platform::application().run(|cx| {
++        gpui_kit::init(cx);
++        // The browser has no system fonts for the text system: embed the app's own face.
++        let fonts = FONT_FILES.iter().map(|b| std::borrow::Cow::Borrowed(*b)).collect();
++        let _ = cx.text_system().add_fonts(fonts);
++        gpui_kit::component::Theme::update(cx, |theme| {
++            theme.font_family = FONT_FAMILY.into();
++        });
++        let _ = gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
++            cx.new(|cx| Demo {
++                count: 0,
++                input: cx.new(|cx| InputState::new(window, cx).placeholder("Type here")),
++            })
++        });
++        cx.activate(true);
++    });
++}

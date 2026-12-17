@@ -1,0 +1,741 @@
+diff --git a/.cargo/config.toml b/.cargo/config.toml
+index b81fdacf12e3e14d45bff2eb170ee5f78a7e40cf..835cb2e7729ef8966bb7c77c7e21b1c6b9a2a851 100644
+--- a/.cargo/config.toml
++++ b/.cargo/config.toml
+@@ -26,3 +26,7 @@ rustflags = ["-C", "link-arg=-ObjC"]
+ # Intel Macs: the x86_64 libwebrtc (webrtc-mac-x64-release) has the same unlinked ObjC categories.
+ [target.x86_64-apple-darwin]
+ rustflags = ["-C", "link-arg=-ObjC"]
++
++# Browser (wasm) port: getrandom 0.3 needs its wasm_js backend selected by cfg.
++[target.wasm32-unknown-unknown]
++rustflags = ["--cfg", "getrandom_backend=\"wasm_js\""]
+diff --git a/Cargo.lock b/Cargo.lock
+index 8a5fd2cd3ce35dc621d1f6cedbd221db111330f3..16426257c642d30643482aea0eeb31649a903bcd 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -113,6 +113,7 @@ dependencies = [
+ name = "agents"
+ version = "0.10.1"
+ dependencies = [
++ "getrandom 0.3.4",
+  "reqwest 0.13.5",
+  "serde",
+  "serde_json",
+@@ -309,6 +310,7 @@ dependencies = [
+  "tempfile",
+  "tokio",
+  "uuid",
++ "web-time",
+  "webview",
+ ]
+ 
+@@ -326,6 +328,7 @@ dependencies = [
+  "directories",
+  "futures-channel",
+  "futures-util",
++ "getrandom 0.3.4",
+  "gpui-kit",
+  "image",
+  "ksni",
+@@ -353,8 +356,10 @@ dependencies = [
+  "tokio",
+  "tray-icon",
+  "url",
++ "wasm-bindgen-futures",
+  "wayland-client",
+  "wayland-protocols",
++ "web-time",
+  "windows 0.62.2",
+  "wl-clipboard-rs",
+  "x11rb",
+@@ -414,6 +419,7 @@ dependencies = [
+  "tokio",
+  "url",
+  "uuid",
++ "web-time",
+  "webview",
+ ]
+ 
+@@ -862,6 +868,8 @@ dependencies = [
+  "percent-encoding",
+  "pin-project-lite",
+  "serde_core",
++ "serde_json",
++ "serde_path_to_error",
+  "sync_wrapper",
+  "tokio",
+  "tower",
+@@ -1250,6 +1258,7 @@ name = "calling"
+ version = "0.10.1"
+ dependencies = [
+  "base64 0.22.1",
++ "calling-wire",
+  "chatsvc",
+  "chrono",
+  "cpal",
+@@ -1286,6 +1295,21 @@ dependencies = [
+  "zune-jpeg 0.5.15",
+ ]
+ 
++[[package]]
++name = "calling-wire"
++version = "0.10.1"
++dependencies = [
++ "base64 0.22.1",
++ "js-sys",
++ "serde",
++ "serde_json",
++ "tokio",
++ "wasm-bindgen",
++ "wasm-bindgen-futures",
++ "web-sys",
++ "web-time",
++]
++
+ [[package]]
+ name = "calloop"
+ version = "0.14.5"
+@@ -1310,6 +1334,12 @@ dependencies = [
+  "wayland-client",
+ ]
+ 
++[[package]]
++name = "cast"
++version = "0.3.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "37b2a672a2cb129a2e41c10b1224bb368f9f37a2b16b612598138befd7b37eb5"
++
+ [[package]]
+ name = "cbc"
+ version = "0.1.2"
+@@ -1430,7 +1460,9 @@ dependencies = [
+  "chrono",
+  "chrono-tz",
+  "futures-util",
++ "getrandom 0.3.4",
+  "iana-time-zone",
++ "js-sys",
+  "log",
+  "percent-encoding",
+  "quick-xml 0.37.5",
+@@ -1446,6 +1478,10 @@ dependencies = [
+  "tokio-tungstenite",
+  "url",
+  "uuid",
++ "wasm-bindgen",
++ "wasm-bindgen-futures",
++ "web-sys",
++ "web-time",
+ ]
+ 
+ [[package]]
+@@ -4425,14 +4461,17 @@ name = "hashbrown"
+ version = "0.17.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
++dependencies = [
++ "foldhash 0.2.0",
++]
+ 
+ [[package]]
+ name = "hashlink"
+-version = "0.10.0"
++version = "0.12.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "7382cf6263419f2d8df38c55d7da83da5c18aef87fc7a7fc1fb1e344edfe14c1"
++checksum = "8fe4badf6aa94b0c8888a01da97c6c5b5757556ca683880f3bc77ff3ca3d2aae"
+ dependencies = [
+- "hashbrown 0.15.5",
++ "hashbrown 0.17.1",
+ ]
+ 
+ [[package]]
+@@ -5404,11 +5443,10 @@ dependencies = [
+ 
+ [[package]]
+ name = "libsqlite3-sys"
+-version = "0.35.0"
++version = "0.39.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "133c182a6a2c87864fe97778797e46c7e999672690dc9fa3ee8e241aa4a9c13f"
++checksum = "14a5f01b87b92705d07b433c06f96cbc764637d81a0bffb5734ce17cf0f9a2b3"
+ dependencies = [
+- "cc",
+  "pkg-config",
+  "vcpkg",
+ ]
+@@ -5724,6 +5762,7 @@ dependencies = [
+  "axum",
+  "base64 0.22.1",
+  "chrono",
++ "getrandom 0.3.4",
+  "percent-encoding",
+  "rand 0.9.5",
+  "reqwest 0.13.5",
+@@ -5738,6 +5777,7 @@ dependencies = [
+  "tokio-util",
+  "toml_edit 0.22.27",
+  "uuid",
++ "wasmtimer",
+ ]
+ 
+ [[package]]
+@@ -5843,6 +5883,16 @@ dependencies = [
+  "unicase",
+ ]
+ 
++[[package]]
++name = "minicov"
++version = "0.3.8"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "4869b6a491569605d66d3952bcdf03df789e5b536e5f0cf7758a7f08a55ae24d"
++dependencies = [
++ "cc",
++ "walkdir",
++]
++
+ [[package]]
+ name = "minijinja"
+ version = "2.24.0"
+@@ -6808,6 +6858,12 @@ dependencies = [
+  "zvariant 5.15.0",
+ ]
+ 
++[[package]]
++name = "oorandom"
++version = "11.1.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
++
+ [[package]]
+ name = "open"
+ version = "5.4.4"
+@@ -8178,6 +8234,16 @@ dependencies = [
+  "thiserror 2.0.21",
+ ]
+ 
++[[package]]
++name = "rsqlite-vfs"
++version = "0.1.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "c51c9ae4df8a7fba42103df5c621fa3c37eccf3a3c650879e90fc48b11cc192c"
++dependencies = [
++ "hashbrown 0.16.1",
++ "thiserror 2.0.21",
++]
++
+ [[package]]
+ name = "rtrb"
+ version = "0.3.5"
+@@ -8186,9 +8252,9 @@ checksum = "fae8ee26b0371a29a77d2b2d6b3ae13aa81def6f9bf1b1b92a32d279a5e709b7"
+ 
+ [[package]]
+ name = "rusqlite"
+-version = "0.37.0"
++version = "0.41.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "165ca6e57b20e1351573e3729b958bc62f0e48025386970b6e4d29e7a7e71f3f"
++checksum = "da9bba6f3506135e120a6586df05be18b48d18896600646a4bec8f993d91a594"
+ dependencies = [
+  "bitflags 2.13.2",
+  "fallible-iterator",
+@@ -8196,6 +8262,7 @@ dependencies = [
+  "hashlink",
+  "libsqlite3-sys",
+  "smallvec",
++ "sqlite-wasm-rs",
+ ]
+ 
+ [[package]]
+@@ -8776,6 +8843,17 @@ dependencies = [
+  "zmij",
+ ]
+ 
++[[package]]
++name = "serde_path_to_error"
++version = "0.1.20"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "10a9ff822e371bb5403e391ecd83e182e0e77ba7f6fe0160b795797109d1b457"
++dependencies = [
++ "itoa",
++ "serde",
++ "serde_core",
++]
++
+ [[package]]
+ name = "serde_repr"
+ version = "0.1.21"
+@@ -8832,6 +8910,7 @@ version = "0.10.1"
+ dependencies = [
+  "base64 0.22.1",
+  "futures-util",
++ "getrandom 0.3.4",
+  "reqwest 0.13.5",
+  "rustls",
+  "serde",
+@@ -8842,6 +8921,9 @@ dependencies = [
+  "tower-layer",
+  "tower-service",
+  "url",
++ "wasm-bindgen-futures",
++ "wasmtimer",
++ "web-sys",
+ ]
+ 
+ [[package]]
+@@ -9083,6 +9165,18 @@ dependencies = [
+  "bitflags 2.13.2",
+ ]
+ 
++[[package]]
++name = "sqlite-wasm-rs"
++version = "0.5.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "dc3efc0da82635d7e1ced0053bbbfa8c7ab9645d0bf36ceb4f7127bb85315d75"
++dependencies = [
++ "cc",
++ "js-sys",
++ "rsqlite-vfs",
++ "wasm-bindgen",
++]
++
+ [[package]]
+ name = "sse-stream"
+ version = "0.2.6"
+@@ -9120,8 +9214,11 @@ dependencies = [
+  "scraper",
+  "serde",
+  "serde_json",
++ "sqlite-wasm-rs",
+  "tempfile",
+  "thiserror 2.0.21",
++ "wasm-bindgen-test",
++ "web-time",
+ ]
+ 
+ [[package]]
+@@ -9566,6 +9663,7 @@ dependencies = [
+  "chatsvc",
+  "chrono",
+  "futures-util",
++ "getrandom 0.3.4",
+  "graph",
+  "iana-time-zone",
+  "image",
+@@ -9583,6 +9681,7 @@ dependencies = [
+  "tokio",
+  "unicode-segmentation",
+  "url",
++ "web-time",
+ ]
+ 
+ [[package]]
+@@ -10778,6 +10877,45 @@ dependencies = [
+  "unicode-ident",
+ ]
+ 
++[[package]]
++name = "wasm-bindgen-test"
++version = "0.3.79"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "ae7499dfd45780a0a91d7ee6bb9ac51970a4479a41a89da443fdda5a39547d42"
++dependencies = [
++ "async-trait",
++ "cast",
++ "js-sys",
++ "libm",
++ "minicov",
++ "nu-ansi-term",
++ "num-traits",
++ "oorandom",
++ "serde",
++ "serde_json",
++ "wasm-bindgen",
++ "wasm-bindgen-futures",
++ "wasm-bindgen-test-macro",
++ "wasm-bindgen-test-shared",
++]
++
++[[package]]
++name = "wasm-bindgen-test-macro"
++version = "0.3.79"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3b84b5ac638bfb168196a1a461fcc8f46a294a18b1b6be52133b4e0db122cc9f"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "syn 3.0.6",
++]
++
++[[package]]
++name = "wasm-bindgen-test-shared"
++version = "0.2.129"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "4f692aa943ccd88363733b77063f32cfed5bc6cbea8e6e8b251b302f881606fe"
++
+ [[package]]
+ name = "wasm-streams"
+ version = "0.4.2"
+@@ -10816,6 +10954,20 @@ dependencies = [
+  "web-sys",
+ ]
+ 
++[[package]]
++name = "wasmtimer"
++version = "0.4.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "40b1426e555d2fbdeabacce5725a6b7e0c2d9c95bd29ef166cd2c513a1539a57"
++dependencies = [
++ "futures",
++ "js-sys",
++ "parking_lot",
++ "pin-project-lite",
++ "slab",
++ "wasm-bindgen",
++]
++
+ [[package]]
+ name = "wayland-backend"
+ version = "0.3.17"
+@@ -10915,6 +11067,44 @@ dependencies = [
+  "pkg-config",
+ ]
+ 
++[[package]]
++name = "web-app"
++version = "0.10.1"
++dependencies = [
++ "app",
++ "js-sys",
++ "wasm-bindgen",
++]
++
++[[package]]
++name = "web-backend"
++version = "0.10.1"
++dependencies = [
++ "axum",
++ "browser",
++ "calling",
++ "calling-wire",
++ "chatsvc",
++ "chrono",
++ "futures-util",
++ "serde",
++ "serde_json",
++ "session",
++ "tempfile",
++ "tokio",
++ "tower",
++ "url",
++ "uuid",
++]
++
++[[package]]
++name = "web-shell"
++version = "0.10.1"
++dependencies = [
++ "gpui-kit",
++ "wasm-bindgen",
++]
++
+ [[package]]
+ name = "web-sys"
+ version = "0.3.106"
+@@ -12521,7 +12711,7 @@ dependencies = [
+  "memchr",
+  "nix 0.32.0",
+  "typed-path",
+- "windows-sys 0.60.2",
++ "windows-sys 0.61.2",
+  "zeroize",
+  "zopfli",
+ ]
+diff --git a/Cargo.toml b/Cargo.toml
+index 8ef9c0a65aa9e2f8130652c103e1f4371e74be9e..3a8b368e6733230634d524c6961c92b39ac21e8e 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -17,7 +17,7 @@ directories = "6"
+ futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+ percent-encoding = "2"
+ regex = "1"
+-rusqlite = { version = "0.37", features = ["bundled"] }
++rusqlite = "0.41"
+ scraper = "0.23"
+ serde = { version = "1", features = ["derive"] }
+ serde_json = "1"
+@@ -27,7 +27,9 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time",
+ tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "handshake"] }
+ url = "2"
+ uuid = { version = "1", default-features = false, features = ["v4"] }
++web-time = "1"
+ 
++app = { path = "crates/app" }
+ app-base = { path = "crates/app-base" }
+ app-call-model = { path = "crates/app-call-model" }
+ app-state = { path = "crates/app-state" }
+@@ -41,6 +43,7 @@ teams-core = { path = "crates/core" }
+ gpui-kit = "=0.7.1"
+ reqwest_client = { package = "gpui-pre-reqwest-client", version = "=0.3.8" }
+ calling = { path = "crates/calling" }
++calling-wire = { path = "crates/calling-wire" }
+ chatsvc = { path = "crates/chatsvc" }
+ webview = { path = "crates/webview" }
+ browser = { path = "crates/browser" }
+@@ -87,3 +90,33 @@ opt-level = 1
+ 
+ [profile.release.package.app-state]
+ opt-level = 1
++
++# The browser bundle (`crates/web-app/build.sh`) is built with this profile; native builds never
++# select it, so the release profile above is unchanged. Size over speed: the page downloads it.
++[profile.release-wasm]
++inherits = "release"
++opt-level = "s"
++lto = true
++codegen-units = 1
++strip = true
++debug = false
++incremental = false
++
++[profile.release-wasm.package."*"]
++opt-level = "s"
++codegen-units = 1
++
++[profile.release-wasm.package.app]
++opt-level = "s"
++
++[profile.release-wasm.package.app-base]
++opt-level = "s"
++
++[profile.release-wasm.package.app-call-model]
++opt-level = "s"
++
++[profile.release-wasm.package.app-ui-kit]
++opt-level = "s"
++
++[profile.release-wasm.package.app-state]
++opt-level = "s"
+diff --git a/docs/wasm-call-seam.md b/docs/wasm-call-seam.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..a2b9a7ed5e7e18ee567b98e208c0f2d0fcdf2a0e
+--- /dev/null
++++ b/docs/wasm-call-seam.md
+@@ -0,0 +1,216 @@
++# Call seam: UI crates versus the call engine
++
++Generated from the code at branch `rk-wasm-call`; line references are to the first non-demo use. Counts: **52 commands**, **51 state/events (CallUpdate)**, **3 engine events**, **12 engine entry points**, **9 media-carrying items** (see section 4).
++
++The UI crates (`app-call-model`, `app-state`, `app-base`, `app`) talk to `calling` through one narrow channel pair plus a few direct calls:
++
++* `CallHandle { commands: UnboundedSender<CallCommand>, updates: UnboundedReceiver<CallUpdate>, video: Arc<VideoHub> }` (`calling/src/control.rs:225`), created per call by `CallEngine::start_call*` / `accept_ring`.
++* `CallEngine` (`calling/src/engine.rs:320`), owned by the launcher `app-state/src/call/launcher.rs`, plus its `EngineEvent` stream.
++* Direct media/device helpers used outside a call (settings, preview, demo): section 5.
++
++
++## 1. Commands (UI to engine): `CallCommand`, 52 variants
++
++Sent with `handle.commands.send(CallCommand::X)`. Payload types must be serde-able on the wire. "Local media" marks commands whose effect is on devices or media paths of the host that runs the engine.
++
++| # | Command | Sent from | Local media |
++|---|---|---|---|
++| 1 | `Mute` | app-call-model/report/mod.rs:481, app-state/call/actions.rs:906 |  |
++| 2 | `DisableAudio` | app-state/call/prejoin.rs:67 |  |
++| 3 | `SelectInput` | app-state/call/actions.rs:486, app-state/call/remote_command.rs:138 | mic device |
++| 4 | `SelectOutput` | app-state/call/actions.rs:489 | speaker device |
++| 5 | `SetMicSettings` | app-state/call/actions.rs:473 | mic chain |
++| 6 | `SetVideoQuality` | app-state/call/actions.rs:475 | send quality |
++| 7 | `RefreshDevices` | (demo only) | re-enumerate devices |
++| 8 | `SetCamera` | app-state/call/actions.rs:349, app-state/call/remote_command.rs:106 | send camera on/off |
++| 9 | `SelectCamera` | app-state/call/actions.rs:483 | camera device |
++| 10 | `StartShare` | app-state/call/actions.rs:994, app-state/call/remote_command.rs:131 | screen share source |
++| 11 | `StartPortalShare` | app-state/call/actions.rs:998 | screen share via portal |
++| 12 | `FinishPortalShare` | (demo only) | screen share via portal |
++| 13 | `AbandonPortalShare` | (demo only) |  |
++| 14 | `StopShare` | app-state/call/actions.rs:1002, app-state/call/remote_command.rs:111 |  |
++| 15 | `SetShareSound` | app-state/call/actions.rs:464 |  |
++| 16 | `SetShareMotion` | app-state/call/actions.rs:467, app-state/call/share_actions.rs:108 |  |
++| 17 | `SetShareStandout` | app-state/call/actions.rs:470, app-state/call/share_actions.rs:115 |  |
++| 18 | `RefreshShareSources` | app-state/call/actions.rs:1010, app-state/call/view_actions.rs:403 | thumbnails |
++| 19 | `ListShareSources` | app-state/call/actions.rs:1021, app-state/call/view_actions.rs:414 | list |
++| 20 | `SetHand` | app-call-model/report/mod.rs:483, app-state/call/actions.rs:1149 |  |
++| 21 | `LowerHand` | app-state/call/actions.rs:1163 |  |
++| 22 | `LowerAllHands` | app-state/call/actions.rs:1173 |  |
++| 23 | `Admit` | app-state/call/actions.rs:1209 |  |
++| 24 | `AdmitAll` | app-state/call/actions.rs:1219 |  |
++| 25 | `Deny` | app-state/call/actions.rs:1229 |  |
++| 26 | `MuteParticipant` | app-state/call/actions.rs:1239 |  |
++| 27 | `MuteAll` | app-state/call/actions.rs:1249 |  |
++| 28 | `Spotlight` | app-state/call/actions.rs:1274 |  |
++| 29 | `StopSpotlight` | app-state/call/actions.rs:1272 |  |
++| 30 | `RemoveParticipant` | app-state/call/actions.rs:1259 |  |
++| 31 | `SetLock` | app-state/call/people_actions.rs:31 |  |
++| 32 | `SetRole` | app-state/call/people_actions.rs:40 |  |
++| 33 | `SetAttendeeModality` | app-state/call/people_actions.rs:56 |  |
++| 34 | `SetAttendeeRestrictions` | app-state/call/people_actions.rs:75 |  |
++| 35 | `Invite` | app-state/call/people_actions.rs:197 |  |
++| 36 | `LoadMeetingOptions` | app-state/call/people_actions.rs:91 |  |
++| 37 | `SaveMeetingOptions` | app-state/call/people_actions.rs:130 |  |
++| 38 | `SetCaptions` | app-state/call/features.rs:76, app-state/call/actions.rs:1302 |  |
++| 39 | `SetBackground` | app-state/call/actions.rs:1338 | virtual background (image path) |
++| 40 | `SetIncomingVideo` | app-state/call/features.rs:141 | receive video on/off |
++| 41 | `SetVideoWants` | app-state/call/view_actions.rs:133 | tells the engine which remote tiles to receive and at what detail |
++| 42 | `SetCameraEffects` | app-state/call/actions.rs:492 | blur/framing/mirror |
++| 43 | `SendReaction` | app-state/call/actions.rs:1189 |  |
++| 44 | `StartRecording` | app-state/call/features.rs:49, app-state/call/actions.rs:2874 |  |
++| 45 | `StopRecording` | app-state/call/features.rs:53, app-state/call/actions.rs:2881 |  |
++| 46 | `SetCaptionLanguage` | app-state/call/features.rs:114, app-state/call/actions.rs:823 |  |
++| 47 | `ConsentToRecording` | app-state/call/features.rs:124, app-state/call/actions.rs:2887 |  |
++| 48 | `Hold` | app-state/call/features.rs:137, app-state/call/actions.rs:3105 |  |
++| 49 | `Transfer` | app-call-model/report/mod.rs:484, app-state/call/features.rs:231 |  |
++| 50 | `OpenWhiteboard` | app-state/call/features.rs:176, app-state/call/actions.rs:3304 |  |
++| 51 | `Hangup` | app-call-model/report/mod.rs:491, app-state/call/features.rs:286 |  |
++| 52 | `EndMeeting` | app-state/call/actions.rs:1058 |  |
++
++## 2. State and events (engine to UI): `CallUpdate`, 51 variants
++
++Received from `handle.updates` and folded into the call model (`app-call-model/src/model.rs`, `app-state/src/call/actions.rs`).
++
++| # | Update | Consumed in | Carries media/levels |
++|---|---|---|---|
++| 1 | `State` | app-call-model/record_rights.rs:170, app-call-model/model.rs:476 |  |
++| 2 | `Muted` | app-call-model/model.rs:485, app-call-model/report/mod.rs:184 |  |
++| 3 | `Levels` | app-call-model/model.rs:493, app-state/call/actions.rs:729 | audio level meters (local, remote), 2 floats per tick |
++| 4 | `Devices` | app-call-model/model.rs:507, app/layout_guard.rs:2861 | audio device lists |
++| 5 | `Selected` | app-call-model/model.rs:508 |  |
++| 6 | `ListenOnly` | app-call-model/model.rs:512 |  |
++| 7 | `Microphone` | app-call-model/model.rs:513 |  |
++| 8 | `Stats` | app-call-model/model.rs:514, app-state/call/actions.rs:728 | packet counters |
++| 9 | `Sample` | app-call-model/model.rs:580, app-call-model/report/mod.rs:232 | periodic stats sample (StatsSample) |
++| 10 | `Diagnostics` | app-call-model/model.rs:582, app-call-model/report/pending.rs:165 | diagnostics bundle |
++| 11 | `Progress` | app-call-model/model.rs:515 |  |
++| 12 | `Roster` | app-call-model/stage_split.rs:197, app-call-model/model.rs:516 |  |
++| 13 | `Speakers` | app-call-model/stage_split.rs:338, app-call-model/model.rs:520 | active speaker MRIs (drives tile highlight) |
++| 14 | `Lobby` | app-call-model/model.rs:524 |  |
++| 15 | `OwnIdentity` | app-call-model/stage_split.rs:194, app-call-model/model.rs:525 |  |
++| 16 | `VideoReady` | app-call-model/model.rs:527, app-state/call/actions.rs:718 | doorbell: frames waiting in VideoHub |
++| 17 | `VideoStopped` | app-call-model/model.rs:527, app-state/call/actions.rs:723 | a video key ended |
++| 18 | `ScreenShare` | app-call-model/stage_split.rs:454, app-call-model/model.rs:526 |  |
++| 19 | `Camera` | app-call-model/model.rs:528, app-call-model/report/mod.rs:188 | local camera on/off |
++| 20 | `Cameras` | app-call-model/model.rs:529, app-state/call/actions.rs:702 | camera list |
++| 21 | `LocalShare` | app-call-model/model.rs:530, app-call-model/report/mod.rs:189 |  |
++| 22 | `SharePicker` | app-call-model/model.rs:536, app/layout_guard.rs:5425 |  |
++| 23 | `ShareSources` | app-call-model/model.rs:537 | share source list |
++| 24 | `ShareThumbnail` | app-call-model/model.rs:542 | raw BGRA thumbnail of a share source (Arc<VideoPicture>) |
++| 25 | `ShareSound` | app-call-model/model.rs:548, app-call-model/report/mod.rs:189 |  |
++| 26 | `OwnHand` | app-call-model/model.rs:549, app-call-model/report/mod.rs:196 |  |
++| 27 | `Reaction` | app-call-model/model.rs:550, app-call-model/report/mod.rs:197 |  |
++| 28 | `Captions` | app-call-model/model.rs:554, app-call-model/report/mod.rs:198 |  |
++| 29 | `Caption` | app-call-model/model.rs:560, app-call-model/report/mod.rs:205 |  |
++| 30 | `BlurTiming` | app-call-model/model.rs:581 | camera effect cost, ms |
++| 31 | `Health` | app-call-model/model.rs:575, app-call-model/report/mod.rs:226 | network health/limitation |
++| 32 | `IncomingVideo` | app-call-model/model.rs:576 |  |
++| 33 | `Recording` | app-call-model/model.rs:561, app-call-model/report/mod.rs:195 |  |
++| 34 | `RecordingPending` | app-call-model/record_rights.rs:259, app-call-model/model.rs:564 |  |
++| 35 | `RecordingAudioOnly` | app-call-model/model.rs:562 |  |
++| 36 | `Transcribing` | app-call-model/model.rs:563 |  |
++| 37 | `ConsentRequired` | app-call-model/model.rs:566, app-state/call/actions.rs:2868 |  |
++| 38 | `Hold` | app-call-model/model.rs:567, app-call-model/report/mod.rs:190 |  |
++| 39 | `Whiteboard` | app-call-model/model.rs:577, app-state/call/actions.rs:3290 |  |
++| 40 | `WhiteboardUrl` | app-call-model/model.rs:586, app-state/call/actions.rs:746 |  |
++| 41 | `BreakoutMove` | app-call-model/model.rs:587, app-state/call/actions.rs:750 |  |
++| 42 | `BreakoutRoom` | app-call-model/model.rs:579 |  |
++| 43 | `ReplacementLink` | app-call-model/model.rs:588, app-state/call/actions.rs:761 |  |
++| 44 | `TransferResult` | app-call-model/model.rs:589, app-state/call/consult.rs:127 |  |
++| 45 | `Capability` | app-call-model/model.rs:578, app-call-model/people.rs:326 |  |
++| 46 | `MeetingOptions` | app-call-model/model.rs:584, app-state/call/actions.rs:754 |  |
++| 47 | `MeetingOptionsSaved` | app-call-model/model.rs:585, app-state/call/actions.rs:768 |  |
++| 48 | `Organizer` | app-call-model/model.rs:583, app-call-model/report/mod.rs:206 |  |
++| 49 | `MeetingChat` | app-call-model/model.rs:553, app-state/call/actions.rs:2941 |  |
++| 50 | `MeetingTenant` | app-call-model/record_rights.rs:271, app-call-model/model.rs:565 |  |
++| 51 | `Notice` | app-call-model/model.rs:527, app-call-model/report/pending.rs:121 |  |
++
++## 3. Engine-level events and entry points
++
++`EngineEvent` (`calling/src/engine.rs:132`), consumed by `app-state/src/call/actions.rs:1505` (`on_engine_event`):
++
++| # | Event | Payload |
++|---|---|---|
++| 1 | `Incoming(IncomingRing)` | ring id, `Caller`, thread, video, group, subject |
++| 2 | `RingEnded{ring_id,kind,answered_by}` | `EndKind` |
++| 3 | `CallbackSocket(StatusEvent)` | chatsvc `StatusEvent` (diagnostics only; needs a wire twin) |
++
++`CallEngine` methods used by `app-state/src/call/launcher.rs`:
++
++| # | Entry point | Line | Notes |
++|---|---|---|---|
++| 1 | `CallEngine::start(session, poll_session, config)` | launcher.rs:447 | needs a signed-in `Session`: backend only (TODO) |
++| 2 | `start_call(CallSpec) -> CallHandle` | launcher.rs:97 |  |
++| 3 | `start_video_call(CallSpec) -> CallHandle` | launcher.rs:104 |  |
++| 4 | `start_consult(CallSpec) -> CallHandle` | launcher.rs:111 |  |
++| 5 | `start_call_on(spec, concurrent, start_camera, control)` | launcher.rs:485 | used by consult/transfer |
++| 6 | `accept_ring(ring_id, AcceptMode) -> Option<CallHandle>` | launcher.rs:117 | async |
++| 7 | `decline_ring(ring_id)` | launcher.rs:122 |  |
++| 8 | `drop_ring(ring_id)` | launcher.rs:128 |  |
++| 9 | `set_default_camera(DeviceChoice)` | launcher.rs:56, 84 |  |
++| 10 | `set_default_mic(MicSettings)` | launcher.rs:57, 91 |  |
++| 11 | `resolve_meeting(&Value) -> MeetingTarget` | launcher.rs:161 | async, Teams REST |
++| 12 | `stop()` | launcher.rs:(app quit) |  |
++
++Free function `calling::meeting::fetch_live_meeting` (launcher.rs:7) also needs the session and goes to the backend.
++
++Types appearing in these signatures: `CallSpec` (Echo, People{callees,thread_id}, Meeting(MeetingTarget)), `AcceptMode`, `Callee`, `MeetingTarget` (contains a `serde_json::Value`), `IncomingRing`, `Caller`, `EndKind`, `LiveMeeting`.
++
++
++## 4. Media-carrying items
++
++| # | Item | Where | What flows | Plan on wasm |
++|---|---|---|---|---|
++| 1 | `VideoHub` (`publish/drain/forget`) holding `VideoPicture{width,height,bgra}` per `VideoKey` (Person(mri), Screen, LocalCamera, LocalScreen) | calling/src/video_frame.rs:77; app-call-model/src/pictures.rs:27 (drain into GPU atlas), model.rs:49 | raw BGRA frames, up to 30 fps person, 15 fps screen | never over the bridge; wasm exposes a stream id per `VideoKey`; `// WASM-TODO:` bind it to a `<video>` fed by the relay |
++| 2 | `CallUpdate::VideoReady` / `VideoStopped(VideoKey)` | control.rs:177-178 | doorbell and end marker for the hub | kept; `VideoReady` is replaced on wasm by `RemoteVideo` stream announcements |
++| 3 | `CallUpdate::ShareThumbnail{source,picture}` | control.rs:187; app-state/src/call/share_actions.rs | raw BGRA thumbnail, small, rare | serialised as base64 BGRA on the bridge (acceptable size); open item: re-encode as PNG |
++| 4 | `CallUpdate::Levels{local,remote}` | control.rs:150 | two floats, about 10 Hz (audio level meters) | plain JSON |
++| 5 | `CallUpdate::Speakers(Vec<String>)` | control.rs | active speaker MRIs | plain JSON |
++| 6 | `CallUpdate::Stats/Sample/Diagnostics/Health` | control.rs | counters, no payload media | plain JSON (needs serde on `StatsSample`, `CallDiagnostics`, `CallHealth`) |
++| 7 | Local camera preview: `camera::start_camera`, `capture::Capture`, `blur::compose`, `background::BackgroundPicture`, `video_frame::picture_from_i420`, `video_pattern::pattern_frame` | app-call-model/src/preview.rs:5-11 | local camera frames into a preview hub | native only; on wasm the preview is a relay stream (`// WASM-TODO:`) |
++| 8 | Device enumeration: `devices::list_devices/shared_factory`, `camera::list_cameras`, `DEFAULT_CAMERA_LABEL` | app/src/settings/devices.rs:3-4 | device lists | backend lists its devices; wasm gets them from `CallUpdate::Devices/Cameras` after `RefreshDevices` |
++| 9 | Demo engine: `CallControl` used as a fake engine, `video.publish`, `bgra_from_i420`, `pattern_frame`, `blur::compose`, `mask::Mask` | app-call-model/src/demo.rs:5-10, 482, 494; demo_scene.rs:2-3 | synthetic frames | demo is native only; gated off on wasm |
++
++## 5. Other `calling::` items used by the UI crates (pure data or helpers)
++
++Pure data (move to the shared wire crate): `VideoKey`, `VideoQuality`, `VideoWant`, `TileDetail`, `MicSettings`, `NoiseMode`, `DeviceChoice`, `DeviceEntry`, `AudioDevice`, `DeviceLists`, `CameraDevice`, `CameraEffects`, `BackgroundChoice`, `ShareSource`, `ShareKind`, `SharePicker`, `RosterEntry`, `MeetingRole`, `Spotlight`, `RaisedHand`, `Modality`, `MeetingCapability`, `MeetingOptions`, `OptionWrite`, `CaptionState`, `CaptionEntry`, `HoldState`, `BreakoutMove`, `ContentShare`, `Replacement`, `Reaction`, `RecordingKind`, `StopScope`, `MuteCommand`, `CallState`, `EndReason`, `EndKind`, `StatsSample`, `CallDiagnostics`, `CallHealth`, `HealthSample`, `TransportDetails`, `NetworkLevel`, `Limitation`, `MediaPath`, `Callee`, `MeetingTarget`, `Caller`, `IncomingRing`, `RingSignal`, `RingState`, `MicStatus`, `Progress`, `LiveMeeting`, `CallSpec`, `AcceptMode`, `ECHO_BOT_MRI`, `RECORDING_BOT_MRI`, `SPOKEN_LANGUAGES`, `notices::*`, `timeline::TimelineEntry`, `meeting_options::*_CHOICES`.
++
++Native helpers used by the UI: `devices::in_use`, `camera::camera_present_or_default`, `camera::migrated_camera_choice`, `camera_entries`, `background::parse_catalog`, `BackgroundCache`, `DefaultBackground`, `diagnostics::STATS_SAMPLE_SECONDS`, `diagnostics::AudioCounters`, `call::VideoReport`, `vaapi_probe::{PROBE_FLAG, run_child, install_subprocess_probe}` (app/src/main.rs:199-224, Linux GPU probe, native only). The first block is pure logic and moves with the data types.
++
++
++
++## 6. What was done about it (branch `rk-wasm-call`)
++
++Layout after the split:
++
++* `crates/calling-wire` (new, no libwebrtc/cpal/nokhwa/tract/session/chatsvc, compiles for wasm32 and native): the commands, updates, events and every type inside them, plus `bridge` (the HTTP/SSE message types) and, on wasm32 only, `remote::RemoteEngine`, the web twin of `CallEngine`.
++* `crates/calling`: on native unchanged API (the moved modules are re-exported under their old paths, `pub use calling_wire::<module>::*`); on wasm32 everything native is `cfg`-gated off, its native dependencies sit in a `cfg(not(wasm32))` table, and `src/web.rs` exposes `CallEngine` (the remote client), `EngineConfig`, `Error`, `Result`, `connect`.
++* `crates/call-backend` (new, native): owns the real `CallEngine` and serves `POST ./bridge/call/command` and `GET ./bridge/call/events` (SSE) on loopback; refuses non-loopback `--listen`; refuses to start until session provisioning exists (`native::start_engine`, TODO(session)).
++
++Module status of `calling` (57 files and directories before the split, ):
++
++* Moved whole into `calling-wire` and shared on both targets (9): end, level, mute, notices, reaction, renegotiation, ring, state, video_quality.
++* Types, constants and pure helpers moved out, native remainder stays and is gated off on wasm (27): background, breakout, call, camera, captions, control, devices, diagnostics, effects, engine, health, hold, meeting, meeting_options, mic_processing, organizer, push, recording, roster, screen, signaling, timeline, transfer, trouter_events, video_frame, video_layout, whiteboard.
++* Native only, gated off on wasm (48): active_speakers, audio, audio_io, awake, band_meter, blur, callee_gate, camera_default, candidates, capture, composite, data_channel, device_watch, error, framing, gain_stage, gpu_effects, host_load, join, latest, loopback_windows, luma_effects, mask, matte, mic_chain, mic_effects, mic_warm, mic_windows, mixer, motion, noise_stage, outcome, pcm, relay, sdp, segmentation, send_control, software_audio, sound_capture, standout, vaapi_probe, video_pattern, video_receive, video_send, voice_bands, voice_high_pass, wav_dump, win_timer.
++
++Wire shape: `CallState`/`RingState` `Instant` fields travel as "milliseconds ago" and use `web_time::Instant` on wasm (`std::time::Instant::now()` panics there); `VideoPicture.bgra` is base64; `OptionWrite`'s `&'static str` fields are interned on read; `EngineEvent::CallbackSocket` carries a wire twin (`SocketStatus`) of chatsvc's `StatusEvent`.
++
++Remote video: the backend consumes `VideoHub` frames (a `FrameSink` hook receives them for the relay, default drops) and announces `Event::RemoteVideo{call_id,key,stream}`; on wasm `VideoHub::stream_id(&key)` returns the id. `// WASM-TODO:` bind it to an HTML video element fed by the relay (`calling-wire/src/video_frame.rs`).
++
++Probe of the 143 distinct `calling::` paths the UI crates name (use statements and inline paths, method calls excluded): 119 resolve on wasm32, 24 do not. The 24: `BackgroundCache`, `DefaultBackground`, `background::{BackgroundPicture,parse_catalog}`, `CallControl`, `call_channel` (demo and tests drive the engine side), `blur`, `mask`, `capture`, `video_pattern`, `camera::{CameraCaptureStats,list_cameras,start_camera}`, `devices::{list_devices,shared_factory}`, `video_frame::{bgra_from_i420,picture_from_i420}`, `vaapi_probe` (3 paths), `meeting::fetch_live_meeting`. These are the local-media, demo and session-bound items: the UI crates must gate or reroute them on wasm.
++
++## 7. Open items and risks
++
++Open (not done):
++
++* UI crates themselves were not touched or checked on wasm: the 24 unresolved paths above need gating or rerouting in `app-call-model`/`app-state`/`app` (demo engine, local camera preview, device listing, VA-API probe, `fetch_live_meeting`). `CallEngine::start_call_on(.., CallControl)` and `session()` have no web twin (launcher.rs:485, :137).
++* Session provisioning of `call-backend` (`native::start_engine`); `fetch_live_meeting` and `CallEngineConfig` knobs are not on the bridge yet.
++* Remote video: ids are announced, nothing renders them; the backend still decodes and converts each remote stream to BGRA and then hands it to a `FrameSink` that drops it by default.
++* SSE: a lagged client skips updates silently (a snapshot re-send on lag is not done); a call leaves the journal when its update channel closes, so a late client does not see `Ended`.
++* `BackgroundChoice::Image(PathBuf)` names a path on the client, meaningless on the backend; device menus list the server's devices; `std::time::Instant::now()` in UI code panics on wasm (use `calling_wire::time::Instant`).
++* The bridge has no authentication: it relies on loopback plus the reverse proxy; the `content-type: application/json` check only stops cross-site form posts.
++
++## 8. How it was checked
++
++Native type-checks run with `DOCS_RS=1`, which makes webrtc-sys skip its C++ build and the libwebrtc download; they prove the types, not linking: `DOCS_RS=1 cargo check -p calling --tests`, `-p call-backend --tests`, `-p app-call-model -p app-state`, `-p app`. Wasm: `cargo check --target wasm32-unknown-unknown -p calling-wire` and `-p calling`. Tests: `cargo test -p calling-wire`, `cargo test -p call-backend --no-default-features`. Native `cargo test -p calling` (needs the linked library) was not run.

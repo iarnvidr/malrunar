@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# The supervisord program of the rusty-teams component: the backend that holds the real Teams session in a
+# managed headless browser and serves the browser build's bridge on loopback. See ../README.md for every setting.
+set -euo pipefail
+
+self="$(readlink -f "${BASH_SOURCE[0]}")"
+RT_ROOT="$(cd "$(dirname "$self")/.." && pwd)"
+export RT_ROOT
+# shellcheck source=../lib/common.sh
+. "$RT_ROOT/lib/common.sh"
+
+if [ "${MALRUNAR_RUSTY_TEAMS_ENABLED:-1}" = 0 ]; then
+    rt_log 'MALRUNAR_RUSTY_TEAMS_ENABLED=0: not starting'
+    exit 0
+fi
+
+rt_require_backend
+token="${MALRUNAR_RUSTY_TEAMS_TOKEN:-}"
+[ -n "$token" ] || rt_die "$RT_EX_CONFIG" 'MALRUNAR_RUSTY_TEAMS_TOKEN is not set: the shared secret the proxy in front of the backend presents (at least 24 characters)'
+[ "${#token}" -ge "$RT_MIN_TOKEN_LENGTH" ] || rt_die "$RT_EX_CONFIG" "MALRUNAR_RUSTY_TEAMS_TOKEN is shorter than $RT_MIN_TOKEN_LENGTH characters"
+rt_drop_privileges "$self" "$@"
+rt_load_common_settings
+rt_browser_args
+
+listen="${MALRUNAR_RUSTY_TEAMS_LISTEN:-127.0.0.1:7721}"
+args=(--listen "$listen" "${RT_BROWSER_ARGS[@]}")
+case "${MALRUNAR_RUSTY_TEAMS_CALLS:-1}" in
+    1) ;;
+    0) args+=(--no-calls) ;;
+    *) rt_die "$RT_EX_CONFIG" "MALRUNAR_RUSTY_TEAMS_CALLS='${MALRUNAR_RUSTY_TEAMS_CALLS}' must be 1 or 0" ;;
+esac
+case "${MALRUNAR_RUSTY_TEAMS_RING:-0}" in
+    0) ;;
+    1) args+=(--ring) ;;
+    *) rt_die "$RT_EX_CONFIG" "MALRUNAR_RUSTY_TEAMS_RING='${MALRUNAR_RUSTY_TEAMS_RING}' must be 0 or 1" ;;
+esac
+
+# The backend takes the secret from WEB_BACKEND_TOKEN (never from an argument, which `ps` shows) and removes
+# it from its environment before it starts the browser; this script's own copy goes with the exec.
+rt_clean_environment
+unset MALRUNAR_RUSTY_TEAMS_TOKEN
+export WEB_BACKEND_TOKEN="$token"
+unset token
+mkdir -p "$RT_DATA_DIR"
+exec "$RT_BACKEND" "${args[@]}"

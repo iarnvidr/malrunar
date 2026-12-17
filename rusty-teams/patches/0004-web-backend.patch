@@ -1,0 +1,2675 @@
+diff --git a/crates/web-backend/Cargo.toml b/crates/web-backend/Cargo.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..e154f3c4c66b4ad2c6ac535c375ad36a111176d1
+--- /dev/null
++++ b/crates/web-backend/Cargo.toml
+@@ -0,0 +1,37 @@
++[package]
++name = "web-backend"
++edition.workspace = true
++version.workspace = true
++license.workspace = true
++publish.workspace = true
++
++# Headless process for the browser build of the app: it owns the real native `Session` (a signed-in
++# Teams tab in a browser it attaches to or launches) and, optionally, the real call engine, and
++# serves the whole bridge on loopback: requests, scripts, real-time events, health and the call
++# endpoints of `calling_wire::bridge`. See `docs/web-backend.md`.
++#
++# `engine` (default) links `calling` (native libwebrtc). Without it the call endpoints answer
++# "not built with calls" and everything else works; the unit tests use that build as well as a
++# fake call backend, and need no WebRTC library.
++[features]
++default = ["engine"]
++engine = ["dep:calling"]
++
++[dependencies]
++axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
++browser.workspace = true
++calling = { workspace = true, optional = true }
++calling-wire.workspace = true
++chatsvc.workspace = true
++futures-util.workspace = true
++serde.workspace = true
++serde_json.workspace = true
++session.workspace = true
++tokio = { workspace = true, features = ["signal"] }
++url.workspace = true
++uuid.workspace = true
++
++[dev-dependencies]
++chrono.workspace = true
++tempfile.workspace = true
++tower = { version = "0.5", features = ["util"] }
+diff --git a/crates/web-backend/src/app.rs b/crates/web-backend/src/app.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..60fe09102fb41f545ab7a6451d5ffb22728327a7
+--- /dev/null
++++ b/crates/web-backend/src/app.rs
+@@ -0,0 +1,25 @@
++//! The whole bridge as one router, behind the shared secret.
++
++use axum::Router;
++use axum::extract::DefaultBodyLimit;
++use axum::middleware;
++
++use crate::auth::{self, Token};
++use crate::realtime::{Hub, Opener};
++use crate::session_routes::{MAX_BODY_BYTES, SessionApi};
++use crate::{Backend, Bridge};
++
++pub fn router<B: Backend, O: Opener>(
++    token: Token,
++    sessions: &SessionApi,
++    hub: &Hub<O>,
++    calls: &Bridge<B>,
++) -> Router {
++    Router::new()
++        .merge(sessions.router())
++        .merge(hub.router())
++        .merge(calls.router())
++        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
++        // Outermost: nothing below it runs, not even body parsing, without the secret.
++        .layer(middleware::from_fn_with_state(token, auth::require))
++}
+diff --git a/crates/web-backend/src/auth.rs b/crates/web-backend/src/auth.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..23250d4d930d5e296d7547a7028d915728f2947d
+--- /dev/null
++++ b/crates/web-backend/src/auth.rs
+@@ -0,0 +1,99 @@
++//! The shared secret between the web console and this process.
++//!
++//! The backend only binds loopback, but any local process (or a page that makes the browser
++//! talk to loopback) could still reach it; the console's reverse proxy adds the secret after it
++//! has authenticated the user, and everything else is refused.
++
++use std::sync::Arc;
++
++use axum::extract::{Request, State};
++use axum::http::{StatusCode, header::HeaderName};
++use axum::middleware::Next;
++use axum::response::{IntoResponse, Response};
++
++pub const HEADER: &str = "x-bridge-token";
++pub const TOKEN_ENV: &str = "WEB_BACKEND_TOKEN";
++/// A shorter secret is guessable; refuse to start with one.
++pub const MIN_TOKEN_LENGTH: usize = 24;
++
++#[derive(Clone)]
++pub struct Token(Arc<[u8]>);
++
++impl Token {
++    pub fn new(secret: &str) -> Result<Token, String> {
++        if secret.len() < MIN_TOKEN_LENGTH {
++            return Err(format!(
++                "the shared secret must be at least {MIN_TOKEN_LENGTH} characters"
++            ));
++        }
++        Ok(Token(secret.as_bytes().into()))
++    }
++
++    /// Reads the secret from the environment variable `name` and removes the variable, so the
++    /// browser this process starts afterwards does not inherit it. (Linux still shows the
++    /// initial environment block in `/proc/<pid>/environ` to the same user and root; keep the
++    /// process under its own user.)
++    ///
++    /// # Safety of the removal
++    /// Call before any other thread starts: `remove_var` is not thread-safe.
++    pub fn take_from_env(name: &str) -> Result<Token, String> {
++        let secret = std::env::var(name).map_err(|_| format!("{name} is not set"));
++        // SAFETY: documented above; `main` calls this before the runtime exists.
++        unsafe { std::env::remove_var(name) };
++        Token::new(secret?.trim())
++    }
++
++    /// Constant time in the length of the secret, so a mismatch does not tell where it began.
++    pub fn matches(&self, presented: &[u8]) -> bool {
++        let mut difference = (self.0.len() != presented.len()) as u8;
++        for (index, byte) in self.0.iter().enumerate() {
++            difference |= byte ^ presented.get(index).copied().unwrap_or(0);
++        }
++        difference == 0
++    }
++}
++
++pub async fn require(State(token): State<Token>, request: Request, next: Next) -> Response {
++    let presented = request
++        .headers()
++        .get(HeaderName::from_static(HEADER))
++        .map(|value| value.as_bytes())
++        .unwrap_or_default();
++    if token.matches(presented) {
++        next.run(request).await
++    } else {
++        (StatusCode::UNAUTHORIZED, "missing or wrong bridge token").into_response()
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_short_secret_is_refused() {
++        assert!(Token::new("short").is_err());
++        assert!(Token::new(&"x".repeat(MIN_TOKEN_LENGTH)).is_ok());
++    }
++
++    #[test]
++    fn only_the_exact_secret_matches() {
++        let secret = "0123456789abcdef0123456789";
++        let token = Token::new(secret).unwrap();
++        assert!(token.matches(secret.as_bytes()));
++        assert!(!token.matches(b""));
++        assert!(!token.matches(b"0123456789abcdef0123456788"));
++        assert!(!token.matches(format!("{secret}x").as_bytes()));
++        assert!(!token.matches(&secret.as_bytes()[..secret.len() - 1]));
++    }
++
++    #[test]
++    fn taking_the_secret_removes_the_variable() {
++        let name = "WEB_BACKEND_TOKEN_TEST_TAKE";
++        // SAFETY: a variable only this test reads or writes.
++        unsafe { std::env::set_var(name, "0123456789abcdef0123456789") };
++        assert!(Token::take_from_env(name).is_ok());
++        assert!(std::env::var(name).is_err());
++        assert!(Token::take_from_env(name).is_err());
++    }
++}
+diff --git a/crates/web-backend/src/bootstrap.rs b/crates/web-backend/src/bootstrap.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4c1034cffbfaebbbdf408f68072b641c45a54ed3
+--- /dev/null
++++ b/crates/web-backend/src/bootstrap.rs
+@@ -0,0 +1,246 @@
++//! How the backend gets a signed-in Teams tab to drive.
++//!
++//! The native `Session` needs a [`Transport`]: a debuggable browser with a tab on
++//! `teams.cloud.microsoft` / `teams.microsoft.com`, in a profile that is signed in. It runs
++//! page scripts in that tab to read the MSAL token cache; it never signs in by itself.
++//!
++//! * Attach: [`session::CdpTransport`] to a Chromium DevTools endpoint, or
++//!   [`browser::BidiTransport`] to a Firefox WebDriver BiDi port. The browser and its tab belong
++//!   to someone else; nothing is launched, parked or restarted.
++//! * Launch: a [`browser::Browser`] of the `browser` crate, headless, with its own profile.
++
++use std::path::Path;
++use std::sync::Arc;
++use std::time::Duration;
++
++use browser::{Browser, BrowserEvent, Config, Engine, SignInBrowser, Watchdog, WatchdogConfig};
++use session::Transport;
++
++use crate::config::{BrowserPlan, DEFAULT_FIREFOX_PORT, Launch};
++
++pub struct Started {
++    pub transport: Arc<dyn Transport>,
++    /// The managed browser, when this process launched one.
++    pub browser: Option<Browser>,
++}
++
++/// Points the `browser` crate at this backend's own state. Call once, before any thread starts:
++/// the crate finds its profile folder and its saved browser choice through the data directory
++/// (`$XDG_DATA_HOME` on Linux), and offers no other knob.
++pub fn prepare_environment(launch: &Launch) -> Result<(), String> {
++    std::fs::create_dir_all(&launch.data_dir)
++        .map_err(|error| format!("cannot create {}: {error}", launch.data_dir.display()))?;
++    // SAFETY: documented above.
++    unsafe { std::env::set_var("XDG_DATA_HOME", &launch.data_dir) };
++    if let Some(path) = &launch.browser {
++        SignInBrowser::Program(path.clone())
++            .save()
++            .map_err(|error| format!("cannot record the browser choice: {error}"))?;
++    }
++    Ok(())
++}
++
++/// The detected configuration with this backend's choices applied: the exact profile folder, and
++/// the debugging port (Chromium stays on its private pipe without one; Firefox always needs one).
++pub fn apply_launch(config: Config, launch: &Launch) -> Config {
++    let mut config = config;
++    if let Some(profile) = &launch.profile_dir {
++        config.profile = profile.to_string_lossy().into_owned();
++    }
++    match (config.engine, launch.debug_port) {
++        (Engine::Firefox, port) => config.with_port(port.unwrap_or(DEFAULT_FIREFOX_PORT)),
++        (Engine::Chromium, Some(port)) => config.with_debug_port(port),
++        (Engine::Chromium, None) => config,
++    }
++}
++
++pub fn managed_browser(launch: &Launch) -> Result<Browser, String> {
++    let config = Config::detect().map_err(|error| format!("no usable browser: {error}"))?;
++    Ok(Browser::new(apply_launch(config, launch)))
++}
++
++/// Whether the managed profile already exists, i.e. someone has signed in with it before.
++pub fn profile_exists(browser: &Browser) -> bool {
++    Path::new(&browser.config().profile).exists()
++}
++
++pub fn endpoint_of(browser: &Browser) -> String {
++    format!("http://127.0.0.1:{}", browser.config().port)
++}
++
++pub async fn start(plan: &BrowserPlan) -> Result<Started, String> {
++    match plan {
++        BrowserPlan::AttachCdp { endpoint } => Ok(Started {
++            transport: Arc::new(session::CdpTransport::new(endpoint)),
++            browser: None,
++        }),
++        BrowserPlan::AttachBidi { port } => Ok(Started {
++            transport: Arc::new(browser::BidiTransport::new(browser::Bidi::new(*port))),
++            browser: None,
++        }),
++        BrowserPlan::Launch(launch) => {
++            let browser = managed_browser(launch)?;
++            if !profile_exists(&browser) {
++                return Err(format!(
++                    "no browser profile at {} yet: sign in once with `--sign-in` (needs a display), or put a signed-in profile there",
++                    browser.config().profile
++                ));
++            }
++            browser
++                .headless()
++                .await
++                .map_err(|error| format!("cannot start the headless browser: {error}"))?;
++            supervise(browser.clone());
++            let transport = browser::session_transport(&browser, &endpoint_of(&browser));
++            Ok(Started { transport, browser: Some(browser) })
++        }
++    }
++}
++
++/// Restarts the browser when it dies or hangs (the watchdog does that) and says what happens.
++fn supervise(browser: Browser) {
++    let mut watchdog = Watchdog::spawn(browser, WatchdogConfig::default());
++    tokio::spawn(async move {
++        while let Some(event) = watchdog.events.recv().await {
++            match event {
++                BrowserEvent::LoginRequired => eprintln!(
++                    "web-backend: Teams asks to sign in; run `web-backend --launch ... --sign-in` on a machine with a display"
++                ),
++                BrowserEvent::Hung => eprintln!("web-backend: browser renderer hung, restarting"),
++                BrowserEvent::Died => eprintln!("web-backend: browser exited, restarting"),
++                BrowserEvent::Started | BrowserEvent::Restarted => {
++                    eprintln!("web-backend: browser ready")
++                }
++            }
++        }
++    });
++}
++
++/// Gives MSAL's session-cookie cache key an expiry once the page is signed in, so a restart of the
++/// managed browser can still read the token cache (otherwise it asks to sign in again). One
++/// success is enough; it is renewed on the next start. Same loop as the app's.
++pub fn spawn_msal_key_persistence(session: session::Session) {
++    if !session.can_persist_msal_key() {
++        return;
++    }
++    tokio::spawn(async move {
++        let mut wait = Duration::from_secs(5);
++        loop {
++            tokio::time::sleep(wait).await;
++            match tokio::time::timeout(Duration::from_secs(10), session.persist_msal_key()).await {
++                Ok(Ok(true)) => {
++                    eprintln!("web-backend: msal key cookie persisted");
++                    return;
++                }
++                Ok(Ok(false)) => {}
++                Ok(Err(error)) => eprintln!("web-backend: msal key cookie not persisted: {error}"),
++                Err(_) => eprintln!("web-backend: msal key cookie persistence timed out"),
++            }
++            wait = (wait * 2).min(Duration::from_secs(300));
++        }
++    });
++}
++
++/// The one-time visible sign-in: opens the managed browser's window, waits until Teams has a
++/// signed-in session, then stops the browser so the profile is flushed and unlocked.
++pub async fn sign_in(launch: &Launch, timeout: Duration) -> Result<(), String> {
++    if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
++        return Err("--sign-in needs a display (DISPLAY or WAYLAND_DISPLAY): run it under a desktop, X forwarding or Xvfb with a VNC viewer".into());
++    }
++    let browser = managed_browser(launch)?;
++    browser
++        .login_window()
++        .await
++        .map_err(|error| format!("cannot open the sign-in window: {error}"))?;
++    eprintln!("web-backend: sign in to Teams in the browser window; waiting up to {}s", timeout.as_secs());
++    let deadline = tokio::time::Instant::now() + timeout;
++    loop {
++        if browser.teams_sign_in_ready().await {
++            break;
++        }
++        if tokio::time::Instant::now() >= deadline {
++            let _ = browser.stop().await;
++            return Err("timed out waiting for the Teams sign-in".into());
++        }
++        tokio::time::sleep(Duration::from_secs(3)).await;
++    }
++    browser
++        .stop()
++        .await
++        .map_err(|error| format!("signed in, but the browser did not stop cleanly: {error}"))?;
++    Ok(())
++}
++
++#[cfg(test)]
++mod tests {
++    use std::collections::HashMap;
++
++    use browser::{ConfigInputs, Platform};
++
++    use super::*;
++
++    fn linux_config() -> Config {
++        let to_local = |path: &str| path.to_owned();
++        Config::resolve(
++            Platform::Linux,
++            browser::DEFAULT_PORT,
++            &ConfigInputs {
++                windows_variables: HashMap::new(),
++                linux_data_dir: Some("/data".into()),
++                home_dir: Some("/home/u".into()),
++                to_local: &to_local,
++            },
++        )
++        .unwrap()
++    }
++
++    fn launch(profile: Option<&str>, port: Option<u16>) -> Launch {
++        Launch {
++            data_dir: "/data".into(),
++            profile_dir: profile.map(Into::into),
++            browser: None,
++            debug_port: port,
++        }
++    }
++
++    #[test]
++    fn chromium_stays_on_its_private_pipe_without_a_debug_port() {
++        let config = apply_launch(linux_config(), &launch(None, None));
++        assert!(config.uses_pipe());
++        assert_eq!(config.profile, "/data/rusty-teams-chrome");
++        let with_port = apply_launch(linux_config(), &launch(None, Some(9400)));
++        assert!(!with_port.uses_pipe() && with_port.port == 9400);
++    }
++
++    #[test]
++    fn an_explicit_profile_folder_replaces_the_default_one() {
++        let config = apply_launch(linux_config(), &launch(Some("/srv/profile"), None));
++        assert_eq!(config.profile, "/srv/profile");
++    }
++
++    #[test]
++    fn attaching_builds_a_transport_without_touching_the_network() {
++        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
++        runtime.block_on(async {
++            let cdp = start(&BrowserPlan::AttachCdp { endpoint: "http://127.0.0.1:9".into() }).await.unwrap();
++            assert!(cdp.browser.is_none() && cdp.transport.supports_cdp());
++            let bidi = start(&BrowserPlan::AttachBidi { port: 9 }).await.unwrap();
++            assert!(bidi.browser.is_none() && !bidi.transport.supports_cdp());
++        });
++    }
++
++    #[test]
++    fn launching_without_a_profile_refuses_instead_of_opening_a_sign_in_page() {
++        let dir = tempfile::tempdir().unwrap();
++        let browser = Browser::new(apply_launch(
++            linux_config(),
++            &Launch {
++                data_dir: dir.path().into(),
++                profile_dir: Some(dir.path().join("missing")),
++                browser: None,
++                debug_port: None,
++            },
++        ));
++        assert!(!profile_exists(&browser));
++    }
++}
+diff --git a/crates/web-backend/src/bridge_tests.rs b/crates/web-backend/src/bridge_tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a7b076ccd0b05041d8e2eb4995fce97227c210b1
+--- /dev/null
++++ b/crates/web-backend/src/bridge_tests.rs
+@@ -0,0 +1,571 @@
++//! The session, script, real-time and auth routes against fakes: a scripted browser tab for the
++//! real native `Session` (the way `session`'s own tests drive it) and a fake Trouter socket.
++
++use std::collections::VecDeque;
++use std::sync::atomic::{AtomicUsize, Ordering};
++use std::sync::{Arc, Mutex};
++use std::time::Duration;
++
++use axum::Router;
++use axum::body::Body;
++use axum::http::{Request as HttpRequest, StatusCode, header};
++use chatsvc::{EventKind, MessageEvent, RealtimeEvent, StatusEvent, StatusKind};
++use futures_util::StreamExt;
++use serde_json::{Value, json};
++use session::bridge_wire::{
++    BridgeRequest, Health, ScriptKind, ScriptRequest, ScriptResult, WireFailure, WireRequest,
++    WireResult, WireScope,
++};
++use session::{
++    App, BoxFuture, Diagnosis, Method, OpenedTab, Request, Scope, Session, SessionConfig,
++    TabChannel, Transport,
++};
++use tokio::sync::mpsc;
++use tower::ServiceExt;
++
++use crate::app;
++use crate::auth::Token;
++use crate::realtime::{Hub, Opener, Source};
++use crate::session_routes::{SessionApi, anonymous_target_allowed};
++use crate::{Bridge, NoCalls};
++
++const SECRET: &str = "0123456789abcdef0123456789abcdef";
++const SCRIPT: &str = "return {ok: true};";
++
++/// A Teams tab that answers each `Runtime.evaluate` with the next scripted value.
++#[derive(Default)]
++struct FakeTab {
++    /// The queue of scripted answers and the last one handed out, which repeats once the queue
++    /// is empty, so a session that asks again (a retry, a reload) still gets one.
++    answers: Arc<Mutex<(VecDeque<Value>, Value)>>,
++    expressions: Arc<Mutex<Vec<String>>>,
++    diagnosis: Mutex<Diagnosis>,
++}
++
++impl FakeTab {
++    fn answering(answers: Vec<Value>) -> Arc<FakeTab> {
++        Arc::new(FakeTab {
++            answers: Arc::new(Mutex::new((answers.into(), Value::Null))),
++            diagnosis: Mutex::new(Diagnosis { login_pending: false, app_tab_open: true }),
++            ..FakeTab::default()
++        })
++    }
++}
++
++impl Transport for FakeTab {
++    fn check(&self) -> BoxFuture<'_, session::Result<()>> {
++        Box::pin(async { Ok(()) })
++    }
++
++    fn open(&self, app: App, _with_events: bool) -> BoxFuture<'_, session::Result<Option<OpenedTab>>> {
++        Box::pin(async move {
++            if app != App::Teams {
++                return Ok(None);
++            }
++            let TabChannel { control, mut commands, .. } = TabChannel::new(false);
++            let answers = self.answers.clone();
++            let expressions = self.expressions.clone();
++            tokio::spawn(async move {
++                while let Some(command) = commands.recv().await {
++                    if command.method != "Runtime.evaluate" {
++                        command.respond(Ok(json!({})));
++                        continue;
++                    }
++                    expressions
++                        .lock()
++                        .unwrap()
++                        .push(command.params["expression"].as_str().unwrap_or_default().to_owned());
++                    let value = {
++                        let mut answers = answers.lock().unwrap();
++                        if let Some(next) = answers.0.pop_front() {
++                            answers.1 = next;
++                        }
++                        answers.1.clone()
++                    };
++                    command.respond(Ok(json!({"result": {"value": value}})));
++                }
++            });
++            Ok(Some((control, None)))
++        })
++    }
++
++    fn wake(&self, _app: App) -> BoxFuture<'_, session::Result<()>> {
++        Box::pin(async { Ok(()) })
++    }
++
++    fn diagnose(&self) -> BoxFuture<'_, session::Result<Diagnosis>> {
++        let diagnosis = *self.diagnosis.lock().unwrap();
++        Box::pin(async move { Ok(diagnosis) })
++    }
++}
++
++// ---- a fake Trouter socket ----
++
++#[derive(Clone, Default)]
++struct FakeSocket {
++    next: Arc<Mutex<Vec<mpsc::UnboundedReceiver<RealtimeEvent>>>>,
++    opened: Arc<Mutex<Vec<(Option<String>, bool)>>>,
++    stopped: Arc<AtomicUsize>,
++    activity: Arc<Mutex<Vec<bool>>>,
++    resends: Arc<AtomicUsize>,
++}
++
++struct FakeSource {
++    events: mpsc::UnboundedReceiver<RealtimeEvent>,
++    shared: FakeSocket,
++}
++
++impl Opener for FakeSocket {
++    type Source = FakeSource;
++
++    async fn open(&self, _app: App, tenant: Option<String>, active: bool) -> Result<FakeSource, String> {
++        self.opened.lock().unwrap().push((tenant, active));
++        let events = self.next.lock().unwrap().pop().ok_or("no socket to hand out")?;
++        Ok(FakeSource { events, shared: self.clone() })
++    }
++}
++
++impl Source for FakeSource {
++    async fn recv(&mut self) -> Option<RealtimeEvent> {
++        self.events.recv().await
++    }
++    fn set_activity(&self, active: bool) {
++        self.shared.activity.lock().unwrap().push(active);
++    }
++    fn resend(&self) {
++        self.shared.resends.fetch_add(1, Ordering::SeqCst);
++    }
++    async fn stop(self) {
++        self.shared.stopped.fetch_add(1, Ordering::SeqCst);
++    }
++}
++
++fn message(id: &str) -> RealtimeEvent {
++    RealtimeEvent::Message(MessageEvent {
++        resource_type: "NewMessage".into(),
++        kind: EventKind::NewMessage,
++        conversation_id: Some("19:abc@thread.v2".into()),
++        message_id: Some(id.into()),
++        received_at: chrono::DateTime::from_timestamp_millis(1_791_368_146_999).unwrap(),
++    })
++}
++
++// ---- harness ----
++
++struct World {
++    router: Router,
++    tab: Arc<FakeTab>,
++    socket: FakeSocket,
++    hub: Hub<FakeSocket>,
++}
++
++async fn world(answers: Vec<Value>) -> World {
++    let tab = FakeTab::answering(answers);
++    let config = SessionConfig {
++        token_wait: Duration::from_millis(300),
++        token_poll: Duration::from_millis(20),
++        login_page_wait: Duration::from_millis(50),
++        ..SessionConfig::default()
++    };
++    let transport: Arc<dyn Transport> = tab.clone();
++    let session = Session::with_transport(transport.clone(), config).await.unwrap();
++    let sessions = SessionApi::new(session, transport, vec![SCRIPT], chatsvc::bridge::nested_apps());
++    let socket = FakeSocket::default();
++    let hub = Hub::new(socket.clone());
++    let calls = Bridge::new(NoCalls("no calls in this test".into()));
++    let router = app::router(Token::new(SECRET).unwrap(), &sessions, &hub, &calls);
++    World { router, tab, socket, hub }
++}
++
++async fn call(router: &Router, method: &str, path: &str, body: Option<String>, token: bool) -> (StatusCode, String) {
++    let mut builder = HttpRequest::builder().method(method).uri(path);
++    if token {
++        builder = builder.header("x-bridge-token", SECRET);
++    }
++    let body = match body {
++        Some(text) => {
++            builder = builder.header(header::CONTENT_TYPE, "application/json");
++            Body::from(text)
++        }
++        None => Body::empty(),
++    };
++    let response = router.clone().oneshot(builder.body(body).unwrap()).await.unwrap();
++    let status = response.status();
++    let bytes = axum::body::to_bytes(response.into_body(), 1 << 22).await.unwrap();
++    (status, String::from_utf8(bytes.to_vec()).unwrap())
++}
++
++fn bridge_request(request: &Request, scope: &Scope, tenant: Option<&str>) -> String {
++    serde_json::to_string(&BridgeRequest {
++        request: WireRequest::from(request),
++        scope: WireScope::from(scope),
++        tenant: tenant.map(str::to_owned),
++    })
++    .unwrap()
++}
++
++fn page_answer(status: u16, body: Value) -> Value {
++    json!({"results": [{"status": status, "body": body, "retryAfter": null}]})
++}
++
++// ---- auth ----
++
++#[tokio::test]
++async fn nothing_is_served_without_the_shared_secret() {
++    let world = world(vec![]).await;
++    for (method, path) in [
++        ("GET", "/bridge/health"),
++        ("POST", "/bridge/request"),
++        ("POST", "/bridge/script"),
++        ("POST", "/bridge/realtime/open"),
++        ("GET", "/bridge/realtime/x/events"),
++        ("POST", "/bridge/call/command"),
++        ("GET", "/bridge/call/events"),
++    ] {
++        let (status, _) = call(&world.router, method, path, None, false).await;
++        assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path}");
++    }
++    let (status, _) = call(&world.router, "GET", "/bridge/health", None, true).await;
++    assert_eq!(status, StatusCode::OK);
++}
++
++#[tokio::test]
++async fn a_wrong_secret_is_refused() {
++    let world = world(vec![]).await;
++    let response = world
++        .router
++        .clone()
++        .oneshot(
++            HttpRequest::get("/bridge/health")
++                .header("x-bridge-token", "0123456789abcdef0123456789abcdeX")
++                .body(Body::empty())
++                .unwrap(),
++        )
++        .await
++        .unwrap();
++    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
++}
++
++// ---- health ----
++
++#[tokio::test]
++async fn health_says_whether_the_session_has_a_tab() {
++    let world = world(vec![]).await;
++    let (status, text) = call(&world.router, "GET", "/bridge/health", None, true).await;
++    assert_eq!(status, StatusCode::OK);
++    let health: Health = serde_json::from_str(&text).unwrap();
++    assert!(health.ok && health.session == "ready");
++    *world.tab.diagnosis.lock().unwrap() = Diagnosis { login_pending: true, app_tab_open: false };
++    let (_, text) = call(&world.router, "GET", "/bridge/health", None, true).await;
++    let health: Health = serde_json::from_str(&text).unwrap();
++    assert!(!health.ok && health.session == "sign-in needed");
++}
++
++// ---- /bridge/request ----
++
++#[tokio::test]
++async fn a_request_goes_through_the_session_and_comes_back_in_the_shape_the_browser_reads() {
++    let world = world(vec![page_answer(200, json!({"value": [1, 2]}))]).await;
++    let request = Request::with_body(Method::Post, "https://graph.microsoft.com/v1.0/me/chats", json!({"a": 1}));
++    let body = bridge_request(&request, &Scope::graph("Chat.Read"), None);
++    let (status, text) = call(&world.router, "POST", "/bridge/request", Some(body), true).await;
++    assert_eq!(status, StatusCode::OK, "{text}");
++    let result: WireResult = serde_json::from_str(&text).unwrap();
++    assert_eq!((result.status, result.body), (200, json!({"value": [1, 2]})));
++    assert_eq!(serde_json::from_str::<Value>(&text).unwrap().as_object().unwrap().len(), 3);
++    // The session sent exactly what the browser asked for, with the scope it named.
++    let expressions = world.tab.expressions.lock().unwrap().clone();
++    assert!(expressions.iter().any(|expression| expression.contains("https://graph.microsoft.com/v1.0/me/chats")));
++    assert!(expressions.iter().any(|expression| expression.contains("Chat.Read")));
++}
++
++#[tokio::test]
++async fn microsofts_own_error_status_stays_a_result_not_a_failure() {
++    let world = world(vec![page_answer(404, json!({"error": {"message": "gone"}}))]).await;
++    let body = bridge_request(&Request::get("https://graph.microsoft.com/v1.0/x"), &Scope::graph("x"), None);
++    let (status, text) = call(&world.router, "POST", "/bridge/request", Some(body), true).await;
++    // A 404 from Graph is an answer the app interprets, so it travels as a result with HTTP 200;
++    // only the session's own failures travel as failures.
++    assert_eq!(status, StatusCode::OK, "{text}");
++    let result: WireResult = serde_json::from_str(&text).unwrap();
++    assert_eq!((result.status, result.body["error"]["message"].as_str()), (404, Some("gone")));
++}
++
++#[tokio::test]
++async fn a_session_that_cannot_get_a_token_answers_a_failure_the_browser_can_turn_back_into_the_error() {
++    let no_token = json!({"noToken": true, "refreshError": "invalid_grant"});
++    let world = world(vec![no_token; 20]).await;
++    let body = bridge_request(&Request::get("https://graph.microsoft.com/v1.0/x"), &Scope::graph("x"), None);
++    let (status, text) = call(&world.router, "POST", "/bridge/request", Some(body), true).await;
++    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{text}");
++    let failure: WireFailure = serde_json::from_str(&text).unwrap();
++    let error: session::Error = failure.into();
++    assert!(error.refresh_refused(), "{error}");
++}
++
++#[tokio::test]
++async fn bad_requests_are_refused_before_they_reach_the_session() {
++    let world = world(vec![]).await;
++    let good = Request::get("https://graph.microsoft.com/v1.0/x");
++    // not JSON
++    let (status, _) = call(&world.router, "POST", "/bridge/request", Some("{".into()), true).await;
++    assert_eq!(status, StatusCode::BAD_REQUEST);
++    // wrong content type
++    let response = world
++        .router
++        .clone()
++        .oneshot(
++            HttpRequest::post("/bridge/request")
++                .header("x-bridge-token", SECRET)
++                .header(header::CONTENT_TYPE, "text/plain")
++                .body(Body::from(bridge_request(&good, &Scope::graph("x"), None)))
++                .unwrap(),
++        )
++        .await
++        .unwrap();
++    assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
++    // a nested app the backend does not know
++    let nested = session::NestedApp { client_id: "evil", redirect_uri: "r", broker_redirect_uri: "b" };
++    let body = bridge_request(&good, &Scope::graph("x").for_nested_app(nested), None);
++    let (status, _) = call(&world.router, "POST", "/bridge/request", Some(body), true).await;
++    assert_eq!(status, StatusCode::FORBIDDEN);
++    // a tenant that is not an id
++    let body = bridge_request(&good, &Scope::graph("x"), Some("../etc"));
++    let (status, _) = call(&world.router, "POST", "/bridge/request", Some(body), true).await;
++    assert_eq!(status, StatusCode::BAD_REQUEST);
++    // an anonymous request to the local network
++    let anonymous = Request::anonymous_binary_get("https://127.0.0.1/secret", vec![]);
++    let (status, _) = call(&world.router, "POST", "/bridge/request", Some(bridge_request(&anonymous, &Scope::graph("x"), None)), true).await;
++    assert_eq!(status, StatusCode::FORBIDDEN);
++    assert!(world.tab.expressions.lock().unwrap().is_empty());
++}
++
++#[test]
++fn anonymous_requests_go_to_public_https_names_only() {
++    assert!(anonymous_target_allowed("https://contoso.sharepoint.com/x?sig=1"));
++    for refused in [
++        "http://contoso.sharepoint.com/x",
++        "https://127.0.0.1/x",
++        "https://[::1]/x",
++        "https://10.0.0.5/x",
++        "https://localhost/x",
++        "https://printer.local/x",
++        "https://intranet/x",
++        "https://user:pw@contoso.sharepoint.com/x",
++        "https://contoso.sharepoint.com:8443/x",
++        "not a url",
++    ] {
++        assert!(!anonymous_target_allowed(refused), "{refused}");
++    }
++}
++
++// ---- /bridge/script ----
++
++fn script_request(body: &str, args: Value) -> String {
++    serde_json::to_string(&ScriptRequest {
++        kind: ScriptKind::Token,
++        app: "teams".into(),
++        scope: Some(WireScope::from(&Scope::graph("x"))),
++        body: body.into(),
++        args,
++        force_refresh: false,
++        extra_ms: 0,
++        tenant: None,
++    })
++    .unwrap()
++}
++
++#[tokio::test]
++async fn only_a_script_the_backend_already_holds_runs() {
++    let world = world(vec![json!({"ok": true}), json!({"ok": true})]).await;
++    let (status, _) = call(&world.router, "POST", "/bridge/script", Some(script_request("return document.cookie;", json!({}))), true).await;
++    assert_eq!(status, StatusCode::FORBIDDEN);
++    assert!(world.tab.expressions.lock().unwrap().is_empty(), "a refused script must not reach the tab");
++    let (status, text) = call(&world.router, "POST", "/bridge/script", Some(script_request(SCRIPT, json!({"n": 1}))), true).await;
++    assert_eq!(status, StatusCode::OK, "{text}");
++    let result: ScriptResult = serde_json::from_str(&text).unwrap();
++    assert_eq!(result.value, json!({"ok": true}));
++}
++
++#[tokio::test]
++async fn a_script_may_only_be_pointed_at_microsoft_hosts() {
++    let world = world(vec![]).await;
++    for args in [json!({"url": "https://evil.example/x"}), json!({"nested": [{"base": "http://graph.microsoft.com"}]})] {
++        let (status, _) = call(&world.router, "POST", "/bridge/script", Some(script_request(SCRIPT, args)), true).await;
++        assert_eq!(status, StatusCode::FORBIDDEN);
++    }
++    let (status, _) = call(&world.router, "POST", "/bridge/script", Some(script_request(SCRIPT, json!({"url": "https://graph.microsoft.com/v1.0/me"}))), true).await;
++    assert_ne!(status, StatusCode::FORBIDDEN);
++}
++
++#[tokio::test]
++async fn the_real_script_list_is_servable_and_personal_is_not_served() {
++    let scripts = chatsvc::bridge::scripts();
++    assert!(!scripts.is_empty());
++    let world = world(vec![]).await;
++    let personal = serde_json::to_string(&ScriptRequest {
++        kind: ScriptKind::Page,
++        app: "personal".into(),
++        scope: None,
++        body: SCRIPT.into(),
++        args: json!({}),
++        force_refresh: false,
++        extra_ms: 0,
++        tenant: None,
++    })
++    .unwrap();
++    let (status, _) = call(&world.router, "POST", "/bridge/script", Some(personal), true).await;
++    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
++}
++
++// ---- real-time ----
++
++async fn open_stream(world: &World, tenant: Option<&str>) -> String {
++    let body = serde_json::to_string(&json!({"app": "teams", "initiallyActive": true, "tenant": tenant})).unwrap();
++    let (status, text) = call(&world.router, "POST", "/bridge/realtime/open", Some(body), true).await;
++    assert_eq!(status, StatusCode::OK, "{text}");
++    serde_json::from_str::<Value>(&text).unwrap()["id"].as_str().unwrap().to_owned()
++}
++
++async fn reader(world: &World, id: &str) -> impl futures_util::Stream<Item = String> + Unpin {
++    let response = world
++        .router
++        .clone()
++        .oneshot(
++            HttpRequest::get(format!("/bridge/realtime/{id}/events"))
++                .header("x-bridge-token", SECRET)
++                .body(Body::empty())
++                .unwrap(),
++        )
++        .await
++        .unwrap();
++    assert_eq!(response.status(), StatusCode::OK);
++    response
++        .into_body()
++        .into_data_stream()
++        .filter_map(|chunk| async move { chunk.ok().map(|bytes| String::from_utf8_lossy(&bytes).into_owned()) })
++        .boxed()
++}
++
++async fn next_data(stream: &mut (impl futures_util::Stream<Item = String> + Unpin)) -> String {
++    loop {
++        let chunk = tokio::time::timeout(Duration::from_secs(5), stream.next()).await.expect("an event").expect("stream open");
++        if let Some(line) = chunk.lines().find_map(|line| line.strip_prefix("data:")) {
++            return line.trim().to_owned();
++        }
++    }
++}
++
++#[tokio::test]
++async fn events_the_socket_decodes_reach_the_browser_unchanged_and_in_order() {
++    let world = world(vec![]).await;
++    let (sender, receiver) = mpsc::unbounded_channel();
++    world.socket.next.lock().unwrap().push(receiver);
++    let id = open_stream(&world, Some("0b1c2d3e-aaaa-bbbb-cccc-1234567890ab")).await;
++    assert_eq!(
++        world.socket.opened.lock().unwrap()[0],
++        (Some("0b1c2d3e-aaaa-bbbb-cccc-1234567890ab".to_owned()), true)
++    );
++    let mut stream = reader(&world, &id).await;
++    let sent = [
++        message("1"),
++        RealtimeEvent::Status(StatusEvent { kind: StatusKind::Connected, detail: String::new() }),
++        message("2"),
++    ];
++    for event in &sent {
++        sender.send(event.clone()).unwrap();
++    }
++    for event in &sent {
++        let received: RealtimeEvent = serde_json::from_str(&next_data(&mut stream).await).unwrap();
++        assert_eq!(&received, event);
++    }
++}
++
++#[tokio::test]
++async fn one_reader_per_stream_and_steering_reaches_the_socket() {
++    let world = world(vec![]).await;
++    let (_sender, receiver) = mpsc::unbounded_channel();
++    world.socket.next.lock().unwrap().push(receiver);
++    let id = open_stream(&world, None).await;
++    let _first = reader(&world, &id).await;
++    let (status, _) = call(&world.router, "GET", &format!("/bridge/realtime/{id}/events"), None, true).await;
++    assert_eq!(status, StatusCode::CONFLICT);
++    let (status, _) = call(&world.router, "POST", &format!("/bridge/realtime/{id}/activity"), Some(r#"{"active":false}"#.into()), true).await;
++    assert_eq!(status, StatusCode::OK);
++    let (status, _) = call(&world.router, "POST", &format!("/bridge/realtime/{id}/resend"), Some("{}".into()), true).await;
++    assert_eq!(status, StatusCode::OK);
++    for _ in 0..100 {
++        if world.socket.resends.load(Ordering::SeqCst) == 1 {
++            break;
++        }
++        tokio::time::sleep(Duration::from_millis(10)).await;
++    }
++    assert_eq!(*world.socket.activity.lock().unwrap(), vec![false]);
++    assert_eq!(world.socket.resends.load(Ordering::SeqCst), 1);
++    let (status, _) = call(&world.router, "POST", "/bridge/realtime/nope/stop", Some("{}".into()), true).await;
++    assert_eq!(status, StatusCode::NOT_FOUND);
++}
++
++async fn wait_until(mut done: impl FnMut() -> bool) {
++    for _ in 0..200 {
++        if done() {
++            return;
++        }
++        tokio::time::sleep(Duration::from_millis(10)).await;
++    }
++    panic!("condition not reached");
++}
++
++#[tokio::test]
++async fn stopping_or_leaving_closes_the_socket_and_forgets_the_stream() {
++    let world = world(vec![]).await;
++    let (_keep, receiver) = mpsc::unbounded_channel();
++    world.socket.next.lock().unwrap().push(receiver);
++    let id = open_stream(&world, None).await;
++    let (status, _) = call(&world.router, "POST", &format!("/bridge/realtime/{id}/stop"), Some("{}".into()), true).await;
++    assert_eq!(status, StatusCode::OK);
++    wait_until(|| world.socket.stopped.load(Ordering::SeqCst) == 1 && world.hub.open_streams() == 0).await;
++
++    // A reader that goes away takes the socket with it.
++    let (_keep2, receiver) = mpsc::unbounded_channel();
++    world.socket.next.lock().unwrap().push(receiver);
++    let id = open_stream(&world, None).await;
++    let stream = reader(&world, &id).await;
++    drop(stream);
++    wait_until(|| world.socket.stopped.load(Ordering::SeqCst) == 2 && world.hub.open_streams() == 0).await;
++}
++
++#[tokio::test]
++async fn the_socket_ending_ends_the_stream_the_browser_reads() {
++    let world = world(vec![]).await;
++    let (sender, receiver) = mpsc::unbounded_channel();
++    world.socket.next.lock().unwrap().push(receiver);
++    let id = open_stream(&world, None).await;
++    let mut stream = reader(&world, &id).await;
++    sender.send(message("1")).unwrap();
++    next_data(&mut stream).await;
++    drop(sender);
++    let end = tokio::time::timeout(Duration::from_secs(5), async {
++        while stream.next().await.is_some() {}
++    })
++    .await;
++    assert!(end.is_ok(), "the stream must end when the socket does");
++}
++
++#[tokio::test]
++async fn the_number_of_streams_is_capped_and_personal_is_not_served() {
++    let world = world(vec![]).await;
++    let mut keep = Vec::new();
++    for _ in 0..crate::realtime::MAX_STREAMS {
++        let (sender, receiver) = mpsc::unbounded_channel();
++        keep.push(sender);
++        world.socket.next.lock().unwrap().push(receiver);
++        open_stream(&world, None).await;
++    }
++    let body = r#"{"app":"teams","initiallyActive":false}"#.to_owned();
++    let (status, _) = call(&world.router, "POST", "/bridge/realtime/open", Some(body), true).await;
++    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
++    let personal = r#"{"app":"personal"}"#.to_owned();
++    let (status, _) = call(&world.router, "POST", "/bridge/realtime/open", Some(personal), true).await;
++    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
++}
+diff --git a/crates/web-backend/src/config.rs b/crates/web-backend/src/config.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..7113455abfb9672b02d354b8c97a91990d31e00c
+--- /dev/null
++++ b/crates/web-backend/src/config.rs
+@@ -0,0 +1,216 @@
++//! Command line and environment of the backend. Flags win over the environment.
++//!
++//! | flag                    | environment                 | meaning |
++//! |-------------------------|-----------------------------|---------|
++//! | `--listen ADDR`         | `WEB_BACKEND_LISTEN`        | loopback address, default `127.0.0.1:7721` |
++//! | `--attach-cdp URL`      | `WEB_BACKEND_ATTACH_CDP`    | use the Chromium already listening on this loopback DevTools URL |
++//! | `--attach-bidi PORT`    | `WEB_BACKEND_ATTACH_BIDI`   | use the Firefox already listening for WebDriver BiDi on this loopback port |
++//! | `--launch`              |                             | launch and keep a managed headless browser (the default when `--data-dir` is given) |
++//! | `--data-dir DIR`        | `WEB_BACKEND_DATA_DIR`      | where the managed browser's profile and state live |
++//! | `--profile-dir DIR`     | `WEB_BACKEND_PROFILE_DIR`   | use exactly this profile folder instead of `<data-dir>/rusty-teams-<engine>` |
++//! | `--browser PATH`        | `WEB_BACKEND_BROWSER`       | the browser executable (Chromium or Firefox family) |
++//! | `--debug-port PORT`     | `WEB_BACKEND_DEBUG_PORT`    | loopback port for the managed browser (Firefox needs one; Chromium uses a private pipe without it) |
++//! | `--sign-in`             |                             | open the visible sign-in window of the managed browser, wait until Teams is signed in, exit |
++//! | `--sign-in-timeout SEC` |                             | how long `--sign-in` waits (default 900) |
++//! | `--no-calls`            |                             | do not start the call engine |
++//! | `--ring`                |                             | register the engine for incoming calls |
++//!
++//! The shared secret is `WEB_BACKEND_TOKEN` (environment only, read once and removed).
++
++use std::net::SocketAddr;
++use std::path::PathBuf;
++use std::time::Duration;
++
++pub const DEFAULT_LISTEN: &str = "127.0.0.1:7721";
++pub const DEFAULT_SIGN_IN_TIMEOUT: Duration = Duration::from_secs(900);
++/// The managed Firefox needs a port for WebDriver BiDi; this one is not the browser crate's
++/// default, so a desktop app's own browser (9222) is not in the way.
++pub const DEFAULT_FIREFOX_PORT: u16 = 9333;
++
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub enum BrowserPlan {
++    /// A Chromium that something else keeps running; the session drives its Teams tab over CDP.
++    AttachCdp { endpoint: String },
++    /// A Firefox that something else keeps running with `--remote-debugging-port`.
++    AttachBidi { port: u16 },
++    Launch(Launch),
++}
++
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct Launch {
++    pub data_dir: PathBuf,
++    pub profile_dir: Option<PathBuf>,
++    pub browser: Option<PathBuf>,
++    pub debug_port: Option<u16>,
++}
++
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct Options {
++    pub listen: SocketAddr,
++    pub plan: BrowserPlan,
++    pub sign_in: bool,
++    pub sign_in_timeout: Duration,
++    pub calls: bool,
++    pub ringable: bool,
++}
++
++pub const USAGE: &str = "usage: web-backend [--listen ADDR] (--attach-cdp URL | --attach-bidi PORT | --launch --data-dir DIR [--profile-dir DIR] [--browser PATH] [--debug-port PORT]) [--sign-in [--sign-in-timeout SEC]] [--no-calls] [--ring]\nthe shared secret comes from WEB_BACKEND_TOKEN";
++
++pub fn parse(
++    args: impl IntoIterator<Item = String>,
++    env: &dyn Fn(&str) -> Option<String>,
++) -> Result<Options, String> {
++    let mut listen = env("WEB_BACKEND_LISTEN");
++    let mut attach_cdp = env("WEB_BACKEND_ATTACH_CDP");
++    let mut attach_bidi = env("WEB_BACKEND_ATTACH_BIDI");
++    let mut launch = false;
++    let mut data_dir = env("WEB_BACKEND_DATA_DIR");
++    let mut profile_dir = env("WEB_BACKEND_PROFILE_DIR");
++    let mut browser = env("WEB_BACKEND_BROWSER");
++    let mut debug_port = env("WEB_BACKEND_DEBUG_PORT");
++    let mut sign_in = false;
++    let mut sign_in_timeout = DEFAULT_SIGN_IN_TIMEOUT;
++    let mut calls = true;
++    let mut ringable = false;
++
++    let mut args = args.into_iter();
++    while let Some(arg) = args.next() {
++        let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
++        match arg.as_str() {
++            "--listen" => listen = Some(value("--listen")?),
++            "--attach-cdp" => attach_cdp = Some(value("--attach-cdp")?),
++            "--attach-bidi" => attach_bidi = Some(value("--attach-bidi")?),
++            "--launch" => launch = true,
++            "--data-dir" => data_dir = Some(value("--data-dir")?),
++            "--profile-dir" => profile_dir = Some(value("--profile-dir")?),
++            "--browser" => browser = Some(value("--browser")?),
++            "--debug-port" => debug_port = Some(value("--debug-port")?),
++            "--sign-in" => sign_in = true,
++            "--sign-in-timeout" => {
++                let seconds: u64 = value("--sign-in-timeout")?
++                    .parse()
++                    .map_err(|_| "--sign-in-timeout is a number of seconds".to_owned())?;
++                sign_in_timeout = Duration::from_secs(seconds);
++            }
++            "--no-calls" => calls = false,
++            "--ring" => ringable = true,
++            "--help" | "-h" => return Err(USAGE.to_owned()),
++            other => return Err(format!("unknown argument {other}\n{USAGE}")),
++        }
++    }
++
++    let listen = listen.unwrap_or_else(|| DEFAULT_LISTEN.to_owned());
++    let listen: SocketAddr = listen.parse().map_err(|error| format!("bad listen address: {error}"))?;
++    if !listen.ip().is_loopback() {
++        return Err(format!(
++            "{listen} is not a loopback address; the backend serves the proxy on this machine only"
++        ));
++    }
++    let port = |name: &str, text: String| {
++        text.trim()
++            .parse::<u16>()
++            .ok()
++            .filter(|port| *port >= 1024)
++            .ok_or_else(|| format!("{name} is a port number from 1024 on"))
++    };
++    let debug_port = debug_port.map(|text| port("--debug-port", text)).transpose()?;
++    let launching = launch || data_dir.is_some() || profile_dir.is_some() || browser.is_some();
++    let chosen = [attach_cdp.is_some(), attach_bidi.is_some(), launching].iter().filter(|set| **set).count();
++    if chosen != 1 {
++        return Err(format!(
++            "choose exactly one of --attach-cdp, --attach-bidi and --launch\n{USAGE}"
++        ));
++    }
++    let plan = if let Some(endpoint) = attach_cdp {
++        let url = url::Url::parse(&endpoint).map_err(|error| format!("bad --attach-cdp: {error}"))?;
++        let loopback = match url.host() {
++            Some(url::Host::Domain(name)) => name == "localhost",
++            Some(url::Host::Ipv4(address)) => address.is_loopback(),
++            Some(url::Host::Ipv6(address)) => address.is_loopback(),
++            None => false,
++        };
++        if url.scheme() != "http" || !loopback {
++            return Err("--attach-cdp must be an http://127.0.0.1:PORT style loopback URL (DevTools is unauthenticated)".into());
++        }
++        BrowserPlan::AttachCdp { endpoint: endpoint.trim_end_matches('/').to_owned() }
++    } else if let Some(text) = attach_bidi {
++        BrowserPlan::AttachBidi { port: port("--attach-bidi", text)? }
++    } else {
++        let data_dir = data_dir.ok_or("--launch needs --data-dir (the managed browser's state)")?;
++        BrowserPlan::Launch(Launch {
++            data_dir: PathBuf::from(data_dir),
++            profile_dir: profile_dir.map(PathBuf::from),
++            browser: browser.map(PathBuf::from),
++            debug_port,
++        })
++    };
++    if sign_in && !matches!(plan, BrowserPlan::Launch(_)) {
++        return Err("--sign-in drives the managed browser: use it with --launch".into());
++    }
++    Ok(Options { listen, plan, sign_in, sign_in_timeout, calls, ringable })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn parse_args(args: &[&str]) -> Result<Options, String> {
++        parse(args.iter().map(|arg| (*arg).to_owned()), &|_| None)
++    }
++
++    #[test]
++    fn one_way_to_reach_a_browser_is_required() {
++        assert!(parse_args(&[]).is_err());
++        assert!(parse_args(&["--attach-cdp", "http://127.0.0.1:9222", "--attach-bidi", "9333"]).is_err());
++        assert!(parse_args(&["--launch"]).unwrap_err().contains("--data-dir"));
++    }
++
++    #[test]
++    fn attaching_takes_a_loopback_endpoint_only() {
++        let options = parse_args(&["--attach-cdp", "http://127.0.0.1:9222/"]).unwrap();
++        assert_eq!(options.plan, BrowserPlan::AttachCdp { endpoint: "http://127.0.0.1:9222".into() });
++        assert!(parse_args(&["--attach-cdp", "http://10.0.0.5:9222"]).is_err());
++        assert!(parse_args(&["--attach-cdp", "https://127.0.0.1:9222"]).is_err());
++        assert_eq!(
++            parse_args(&["--attach-bidi", "9333"]).unwrap().plan,
++            BrowserPlan::AttachBidi { port: 9333 }
++        );
++        assert!(parse_args(&["--attach-bidi", "80"]).is_err());
++    }
++
++    #[test]
++    fn the_listen_address_must_be_loopback() {
++        let attach = ["--attach-bidi", "9333"];
++        assert!(parse_args(&[&attach[..], &["--listen", "0.0.0.0:7721"]].concat()).is_err());
++        assert!(parse_args(&[&attach[..], &["--listen", "[::1]:7000"]].concat()).is_ok());
++        assert_eq!(parse_args(&attach).unwrap().listen.to_string(), DEFAULT_LISTEN);
++    }
++
++    #[test]
++    fn launching_reads_flags_and_the_environment() {
++        let env = |name: &str| (name == "WEB_BACKEND_DATA_DIR").then(|| "/srv/wb".to_owned());
++        let options = parse(
++            ["--browser", "/opt/firefox/firefox", "--debug-port", "9400", "--ring", "--no-calls"].map(String::from),
++            &env,
++        )
++        .unwrap();
++        assert_eq!(
++            options.plan,
++            BrowserPlan::Launch(Launch {
++                data_dir: "/srv/wb".into(),
++                profile_dir: None,
++                browser: Some("/opt/firefox/firefox".into()),
++                debug_port: Some(9400),
++            })
++        );
++        assert!(options.ringable && !options.calls);
++    }
++
++    #[test]
++    fn signing_in_needs_the_managed_browser() {
++        assert!(parse_args(&["--attach-bidi", "9333", "--sign-in"]).is_err());
++        let options = parse_args(&["--launch", "--data-dir", "/d", "--sign-in", "--sign-in-timeout", "60"]).unwrap();
++        assert!(options.sign_in);
++        assert_eq!(options.sign_in_timeout, Duration::from_secs(60));
++    }
++}
+diff --git a/crates/web-backend/src/lib.rs b/crates/web-backend/src/lib.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a02fb0c3f2fdb572e14d4b54085c0690f17ae0d5
+--- /dev/null
++++ b/crates/web-backend/src/lib.rs
+@@ -0,0 +1,385 @@
++//! The backend of the browser build: the whole bridge on loopback, behind a shared secret.
++//!
++//! * `session_routes`: `/bridge/request`, `/bridge/script`, `/bridge/health` on the native `Session`.
++//! * `realtime`: `/bridge/realtime/*`, the native Trouter socket forwarded as Server-Sent Events.
++//! * [`Bridge`]: `/bridge/call/command` and `/bridge/call/events` for the call engine. It owns
++//!   the logic and is generic over a [`Backend`], the part that talks to the engine. The
++//!   `engine` feature supplies the real one (`native`); the tests use a fake.
++//! * `auth`, `app`: the secret header and the composition of the routers.
++//! * `config`, `bootstrap`: flags, and how the session gets its signed-in browser tab.
++
++use std::collections::HashMap;
++use std::convert::Infallible;
++use std::future::Future;
++use std::sync::{Arc, Mutex};
++
++use axum::Router;
++use axum::extract::State;
++use axum::http::{HeaderMap, StatusCode, header};
++use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
++use axum::response::{IntoResponse, Response};
++use axum::routing::{get, post};
++use calling_wire::bridge::{
++    COMMAND_PATH, EVENTS_PATH, Event, PROTOCOL_VERSION, Reply, Request, StartKind,
++};
++use calling_wire::call::{AcceptMode, CallSpec};
++use calling_wire::control::{CallCommand, CallHandle, CallUpdate};
++use calling_wire::devices::DeviceChoice;
++use calling_wire::engine::EngineEvent;
++use calling_wire::mic_processing::MicSettings;
++use calling_wire::signaling::MeetingTarget;
++use calling_wire::video_frame::{VideoKey, VideoPicture};
++use futures_util::stream::{self, Stream, StreamExt};
++use tokio::sync::{broadcast, mpsc};
++
++pub mod app;
++pub mod auth;
++pub mod bootstrap;
++pub mod config;
++#[cfg(feature = "engine")]
++pub mod native;
++pub mod realtime;
++pub mod session_routes;
++
++/// The call backend of a process without an engine (`--no-calls`, or a build without the
++/// `engine` feature): every call ends at once, saying why.
++#[derive(Clone)]
++pub struct NoCalls(pub String);
++
++impl Backend for NoCalls {
++    fn start_call(&self, _spec: CallSpec, _kind: StartKind) -> CallHandle {
++        use calling_wire::state::{CallState, EndReason};
++        let (commands, _unused) = mpsc::unbounded_channel();
++        let (updates_sender, updates) = mpsc::unbounded_channel();
++        let video = calling_wire::video_frame::VideoHub::new(updates_sender.clone());
++        let _ = updates_sender
++            .send(CallUpdate::State(CallState::Ended { reason: EndReason::Failed(self.0.clone()) }));
++        CallHandle { commands, updates, video }
++    }
++    async fn accept_ring(&self, _ring_id: u64, _mode: AcceptMode) -> Option<CallHandle> {
++        None
++    }
++    fn decline_ring(&self, _ring_id: u64) {}
++    fn drop_ring(&self, _ring_id: u64) {}
++    fn set_default_camera(&self, _camera: DeviceChoice) {}
++    fn set_default_mic(&self, _mic: MicSettings) {}
++    async fn resolve_meeting(&self, _meeting_data: serde_json::Value) -> Result<MeetingTarget, String> {
++        Err(self.0.clone())
++    }
++    async fn stop(&self) {}
++}
++
++/// What the bridge needs from the engine. `native::NativeBackend` implements it over
++/// `calling::CallEngine`.
++pub trait Backend: Clone + Send + Sync + 'static {
++    fn start_call(&self, spec: CallSpec, kind: StartKind) -> CallHandle;
++    fn accept_ring(
++        &self,
++        ring_id: u64,
++        mode: AcceptMode,
++    ) -> impl Future<Output = Option<CallHandle>> + Send;
++    fn decline_ring(&self, ring_id: u64);
++    fn drop_ring(&self, ring_id: u64);
++    fn set_default_camera(&self, camera: DeviceChoice);
++    fn set_default_mic(&self, mic: MicSettings);
++    fn resolve_meeting(
++        &self,
++        meeting_data: serde_json::Value,
++    ) -> impl Future<Output = Result<MeetingTarget, String>> + Send;
++    fn stop(&self) -> impl Future<Output = ()> + Send;
++}
++
++/// Receives the frames the UI never sees over the bridge, for the separate relay to carry.
++/// The default drops them.
++pub trait FrameSink: Send + Sync {
++    fn frame(&self, _call_id: u64, _key: &VideoKey, _picture: &VideoPicture) {}
++}
++
++struct DropFrames;
++impl FrameSink for DropFrames {}
++
++struct ActiveCall {
++    commands: mpsc::UnboundedSender<CallCommand>,
++    /// Latest value of each state-like update, replayed to an events client that (re)connects.
++    journal: HashMap<String, CallUpdate>,
++    streams: HashMap<VideoKey, String>,
++}
++
++struct Inner<B> {
++    backend: B,
++    calls: Mutex<HashMap<u64, ActiveCall>>,
++    events: broadcast::Sender<Event>,
++    frames: Arc<dyn FrameSink>,
++}
++
++pub struct Bridge<B: Backend> {
++    inner: Arc<Inner<B>>,
++}
++
++impl<B: Backend> Clone for Bridge<B> {
++    fn clone(&self) -> Self {
++        Bridge { inner: self.inner.clone() }
++    }
++}
++
++/// Updates that are moments, not state: never replayed.
++fn replayable(update: &CallUpdate) -> bool {
++    !matches!(
++        update,
++        CallUpdate::Levels { .. }
++            | CallUpdate::VideoReady
++            | CallUpdate::VideoStopped(_)
++            | CallUpdate::ShareThumbnail { .. }
++            | CallUpdate::BlurTiming(_)
++            | CallUpdate::Reaction { .. }
++            | CallUpdate::Caption(_)
++            | CallUpdate::Notice(_)
++            | CallUpdate::Organizer { .. }
++            | CallUpdate::TransferResult { .. }
++            | CallUpdate::MeetingOptionsSaved(_)
++            | CallUpdate::Stats { .. }
++            | CallUpdate::Sample(_)
++    )
++}
++
++/// The serde tag of the variant, used as the journal key.
++fn variant_name(update: &CallUpdate) -> String {
++    match serde_json::to_value(update) {
++        Ok(serde_json::Value::String(name)) => name,
++        Ok(serde_json::Value::Object(map)) => map.keys().next().cloned().unwrap_or_default(),
++        _ => String::new(),
++    }
++}
++
++pub fn stream_id(call_id: u64, key: &VideoKey) -> String {
++    match key {
++        VideoKey::Person(mri) => format!("{call_id}/person/{mri}"),
++        VideoKey::Screen => format!("{call_id}/screen"),
++        VideoKey::LocalCamera => format!("{call_id}/local-camera"),
++        VideoKey::LocalScreen => format!("{call_id}/local-screen"),
++    }
++}
++
++impl<B: Backend> Bridge<B> {
++    pub fn new(backend: B) -> Self {
++        Self::with_frames(backend, Arc::new(DropFrames))
++    }
++
++    pub fn with_frames(backend: B, frames: Arc<dyn FrameSink>) -> Self {
++        let (events, _) = broadcast::channel(4096);
++        Bridge { inner: Arc::new(Inner { backend, calls: Mutex::default(), events, frames }) }
++    }
++
++    /// Feeds the engine-level events (rings, socket status) into the event stream.
++    pub fn forward_engine_events(&self, mut events: mpsc::UnboundedReceiver<EngineEvent>) {
++        let bridge = self.clone();
++        tokio::spawn(async move {
++            while let Some(event) = events.recv().await {
++                let _ = bridge.inner.events.send(Event::Engine { event });
++            }
++        });
++    }
++
++    pub fn router(&self) -> Router {
++        Router::new()
++            .route(COMMAND_PATH.trim_start_matches('.'), post(command::<B>))
++            .route(EVENTS_PATH.trim_start_matches('.'), get(events::<B>))
++            .with_state(self.clone())
++    }
++
++    /// Takes a started call under the client's id and pumps its updates into the stream.
++    fn adopt(&self, call_id: u64, mut handle: CallHandle) {
++        self.inner.calls.lock().expect("calls lock").insert(
++            call_id,
++            ActiveCall {
++                commands: handle.commands.clone(),
++                journal: HashMap::new(),
++                streams: HashMap::new(),
++            },
++        );
++        let bridge = self.clone();
++        tokio::spawn(async move {
++            while let Some(update) = handle.updates.recv().await {
++                bridge.relay_update(call_id, &handle, update);
++            }
++            bridge.inner.calls.lock().expect("calls lock").remove(&call_id);
++        });
++    }
++
++    fn relay_update(&self, call_id: u64, handle: &CallHandle, update: CallUpdate) {
++        match &update {
++            CallUpdate::VideoReady => {
++                // Pictures stay here: the relay (not this bridge) carries pixels. Announce each
++                // new key once, hand the frame to the sink, and drop it.
++                for (key, picture) in handle.video.drain() {
++                    self.inner.frames.frame(call_id, &key, &picture);
++                    let new = {
++                        let mut calls = self.inner.calls.lock().expect("calls lock");
++                        calls.get_mut(&call_id).is_some_and(|call| {
++                            call.streams.insert(key.clone(), stream_id(call_id, &key)).is_none()
++                        })
++                    };
++                    if new {
++                        let _ = self.inner.events.send(Event::RemoteVideo {
++                            call_id,
++                            stream: Some(stream_id(call_id, &key)),
++                            key,
++                        });
++                    }
++                }
++                return;
++            }
++            CallUpdate::VideoStopped(key) => {
++                handle.video.forget(key);
++                let had = self
++                    .inner
++                    .calls
++                    .lock()
++                    .expect("calls lock")
++                    .get_mut(&call_id)
++                    .is_some_and(|call| call.streams.remove(key).is_some());
++                if had {
++                    let _ = self.inner.events.send(Event::RemoteVideo {
++                        call_id,
++                        key: key.clone(),
++                        stream: None,
++                    });
++                }
++                return;
++            }
++            _ => {}
++        }
++        if replayable(&update) {
++            if let Some(call) = self.inner.calls.lock().expect("calls lock").get_mut(&call_id) {
++                call.journal.insert(variant_name(&update), update.clone());
++            }
++        }
++        let _ = self.inner.events.send(Event::Call { call_id, update });
++    }
++
++    /// Everything a client that connects now needs to catch up.
++    fn snapshot(&self) -> Vec<Event> {
++        let calls = self.inner.calls.lock().expect("calls lock");
++        let mut ids: Vec<_> = calls.keys().copied().collect();
++        ids.sort_unstable();
++        let mut out = vec![Event::Hello { protocol: PROTOCOL_VERSION }];
++        for call_id in ids {
++            let call = &calls[&call_id];
++            out.extend(
++                call.journal
++                    .values()
++                    .map(|update| Event::Call { call_id, update: update.clone() }),
++            );
++            out.extend(call.streams.iter().map(|(key, stream)| Event::RemoteVideo {
++                call_id,
++                key: key.clone(),
++                stream: Some(stream.clone()),
++            }));
++        }
++        out
++    }
++
++    pub async fn handle(&self, request: Request) -> Reply {
++        let backend = &self.inner.backend;
++        match request {
++            Request::StartCall { call_id, spec, kind } => {
++                self.adopt(call_id, backend.start_call(spec, kind));
++                Reply::Ok
++            }
++            Request::AcceptRing { call_id, ring_id, mode } => {
++                match backend.accept_ring(ring_id, mode).await {
++                    Some(handle) => {
++                        self.adopt(call_id, handle);
++                        Reply::Accepted { started: true }
++                    }
++                    None => Reply::Accepted { started: false },
++                }
++            }
++            Request::DeclineRing { ring_id } => {
++                backend.decline_ring(ring_id);
++                Reply::Ok
++            }
++            Request::DropRing { ring_id } => {
++                backend.drop_ring(ring_id);
++                Reply::Ok
++            }
++            Request::SetDefaultCamera { camera } => {
++                backend.set_default_camera(camera);
++                Reply::Ok
++            }
++            Request::SetDefaultMic { mic } => {
++                backend.set_default_mic(mic);
++                Reply::Ok
++            }
++            Request::ResolveMeeting { meeting_data } => {
++                Reply::Meeting { result: backend.resolve_meeting(meeting_data).await }
++            }
++            Request::Call { call_id, command } => {
++                let sender = self
++                    .inner
++                    .calls
++                    .lock()
++                    .expect("calls lock")
++                    .get(&call_id)
++                    .map(|call| call.commands.clone());
++                match sender {
++                    Some(sender) if sender.send(command).is_ok() => Reply::Ok,
++                    _ => Reply::Error { message: format!("no live call {call_id}") },
++                }
++            }
++            Request::Stop => {
++                backend.stop().await;
++                Reply::Ok
++            }
++        }
++    }
++}
++
++async fn command<B: Backend>(
++    State(bridge): State<Bridge<B>>,
++    headers: HeaderMap,
++    body: String,
++) -> Response {
++    // A cross-site form post cannot set this type without a CORS preflight the server never
++    // answers, so a page on another origin cannot drive the engine through the browser.
++    let json = headers
++        .get(header::CONTENT_TYPE)
++        .and_then(|value| value.to_str().ok())
++        .is_some_and(|value| value.starts_with("application/json"));
++    if !json {
++        return (StatusCode::UNSUPPORTED_MEDIA_TYPE, "content-type must be application/json")
++            .into_response();
++    }
++    match serde_json::from_str::<Request>(&body) {
++        Ok(request) => axum::Json(bridge.handle(request).await).into_response(),
++        Err(error) => (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
++    }
++}
++
++async fn events<B: Backend>(
++    State(bridge): State<Bridge<B>>,
++) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
++    // Subscribe first, then snapshot: an update in between arrives twice, which the UI
++    // tolerates (state updates are idempotent), instead of not at all.
++    let live = bridge.inner.events.subscribe();
++    let replay = stream::iter(bridge.snapshot());
++    let live = stream::unfold(live, |mut receiver| async move {
++        loop {
++            match receiver.recv().await {
++                Ok(event) => return Some((event, receiver)),
++                Err(broadcast::error::RecvError::Lagged(_)) => continue,
++                Err(broadcast::error::RecvError::Closed) => return None,
++            }
++        }
++    });
++    let stream = replay.chain(live).map(|event| {
++        let data = serde_json::to_string(&event).unwrap_or_else(|_| "null".to_owned());
++        Ok(SseEvent::default().data(data))
++    });
++    Sse::new(stream).keep_alive(KeepAlive::default())
++}
++
++#[cfg(test)]
++mod bridge_tests;
++#[cfg(test)]
++mod tests;
+diff --git a/crates/web-backend/src/main.rs b/crates/web-backend/src/main.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..31bb300e695faf5808117b0e057015eedabaaa96
+--- /dev/null
++++ b/crates/web-backend/src/main.rs
+@@ -0,0 +1,129 @@
++//! `web-backend`: serves the browser build's bridge on loopback. See `docs/web-backend.md`.
++//!
++//! Never started against an account by the tests; the signed-in browser is the operator's.
++
++use std::sync::Arc;
++
++use session::{Session, SessionConfig, Transport};
++use web_backend::app;
++use web_backend::auth::{TOKEN_ENV, Token};
++use web_backend::bootstrap;
++use web_backend::config::{self, BrowserPlan};
++use web_backend::realtime::Hub;
++use web_backend::realtime::native::NativeOpener;
++use web_backend::session_routes::SessionApi;
++use web_backend::{Bridge, NoCalls};
++
++fn fail(code: i32, message: impl std::fmt::Display) -> ! {
++    eprintln!("web-backend: {message}");
++    std::process::exit(code);
++}
++
++fn main() {
++    let options = match config::parse(std::env::args().skip(1), &|name| std::env::var(name).ok()) {
++        Ok(options) => options,
++        Err(message) => fail(2, message),
++    };
++    // Everything that touches the environment happens here, before any thread exists.
++    let token = if options.sign_in {
++        None
++    } else {
++        match Token::take_from_env(TOKEN_ENV) {
++            Ok(token) => Some(token),
++            Err(message) => fail(2, format!("{message}; refusing to start without the shared secret")),
++        }
++    };
++    if let BrowserPlan::Launch(launch) = &options.plan {
++        if let Err(message) = bootstrap::prepare_environment(launch) {
++            fail(2, message);
++        }
++    }
++    session::ensure_crypto_provider();
++    let runtime = tokio::runtime::Builder::new_multi_thread()
++        .enable_all()
++        .build()
++        .unwrap_or_else(|error| fail(1, format!("cannot start the runtime: {error}")));
++    runtime.block_on(run(options, token));
++}
++
++async fn run(options: config::Options, token: Option<Token>) {
++    if options.sign_in {
++        let BrowserPlan::Launch(launch) = &options.plan else { unreachable!("checked by the parser") };
++        match bootstrap::sign_in(launch, options.sign_in_timeout).await {
++            Ok(()) => {
++                eprintln!("web-backend: signed in; the profile is ready for a normal start");
++                return;
++            }
++            Err(message) => fail(4, message),
++        }
++    }
++    let token = token.expect("a normal start has its secret");
++    let started = match bootstrap::start(&options.plan).await {
++        Ok(started) => started,
++        Err(message) => fail(3, message),
++    };
++    let transport: Arc<dyn Transport> = started.transport;
++    let session = match Session::with_transport(transport.clone(), SessionConfig::for_app()).await {
++        Ok(session) => session,
++        Err(error) => fail(3, format!("no session on the browser: {error}")),
++    };
++    if started.browser.is_some() {
++        bootstrap::spawn_msal_key_persistence(session.clone());
++    }
++    let sessions = SessionApi::new(
++        session.clone(),
++        transport.clone(),
++        chatsvc::bridge::scripts(),
++        chatsvc::bridge::nested_apps(),
++    );
++    let hub = Hub::new(NativeOpener { session });
++    let listener = match tokio::net::TcpListener::bind(options.listen).await {
++        Ok(listener) => listener,
++        Err(error) => fail(1, format!("cannot bind {}: {error}", options.listen)),
++    };
++    let router = if options.calls {
++        serve_calls(token, &sessions, &hub, transport, options.ringable)
++    } else {
++        let calls = Bridge::new(NoCalls("calls are switched off (--no-calls)".into()));
++        app::router(token, &sessions, &hub, &calls)
++    };
++    eprintln!("web-backend: listening on http://{}", options.listen);
++    let served = axum::serve(listener, router)
++        .with_graceful_shutdown(async {
++            let _ = tokio::signal::ctrl_c().await;
++        })
++        .await;
++    if let Some(browser) = started.browser {
++        let _ = browser.stop().await;
++    }
++    if let Err(error) = served {
++        fail(1, error);
++    }
++}
++
++#[cfg(feature = "engine")]
++fn serve_calls<O: web_backend::realtime::Opener>(
++    token: Token,
++    sessions: &SessionApi,
++    hub: &Hub<O>,
++    transport: Arc<dyn Transport>,
++    ringable: bool,
++) -> axum::Router {
++    let (backend, engine_events) = web_backend::native::spawn_engine(transport, ringable);
++    let calls = Bridge::new(backend);
++    calls.forward_engine_events(engine_events);
++    app::router(token, sessions, hub, &calls)
++}
++
++#[cfg(not(feature = "engine"))]
++fn serve_calls<O: web_backend::realtime::Opener>(
++    token: Token,
++    sessions: &SessionApi,
++    hub: &Hub<O>,
++    _transport: Arc<dyn Transport>,
++    _ringable: bool,
++) -> axum::Router {
++    let calls = Bridge::new(NoCalls("this build has no call engine".into()));
++    app::router(token, sessions, hub, &calls)
++}
++
+diff --git a/crates/web-backend/src/native.rs b/crates/web-backend/src/native.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d850baf1e72189c6341fb93a0b1bbbcdef465e61
+--- /dev/null
++++ b/crates/web-backend/src/native.rs
+@@ -0,0 +1,183 @@
++//! The real call backend: `calling::CallEngine` with its native libwebrtc, devices and effects,
++//! started on the backend's own sessions exactly as `app-state/src/call/launcher.rs` starts it.
++//!
++//! The engine needs a working session (a signed-in tab), so it is started in the background and
++//! retried; calls asked for before it is up end at once with the reason.
++
++use std::sync::{Arc, Mutex};
++use std::time::Duration;
++
++use calling::{
++    AcceptMode, CallEngine, CallHandle, CallSpec, DeviceChoice, EngineConfig, EngineEvent,
++    MeetingTarget, MicSettings,
++};
++use calling_wire::bridge::StartKind;
++use calling_wire::control::CallUpdate;
++use calling_wire::state::{CallState, EndReason};
++use calling_wire::video_frame::VideoHub;
++use session::{Session, SessionConfig, Transport};
++use tokio::sync::{mpsc, watch};
++
++use crate::Backend;
++
++const START_RETRY_STEPS: [Duration; 3] =
++    [Duration::from_secs(2), Duration::from_secs(5), Duration::from_secs(10)];
++const START_RETRY_STEADY: Duration = Duration::from_secs(30);
++
++#[derive(Clone)]
++pub struct NativeBackend {
++    engine: watch::Receiver<Option<CallEngine>>,
++    defaults: Arc<Mutex<Defaults>>,
++    /// Why there is no engine yet (the last start failure).
++    reason: watch::Receiver<String>,
++}
++
++struct Defaults {
++    camera: DeviceChoice,
++    mic: MicSettings,
++}
++
++impl NativeBackend {
++    fn engine(&self) -> Option<CallEngine> {
++        self.engine.borrow().clone()
++    }
++
++    fn not_ready(&self) -> String {
++        let reason = self.reason.borrow().clone();
++        if reason.is_empty() {
++            "the call engine is starting".to_owned()
++        } else {
++            format!("the call engine is not running: {reason}")
++        }
++    }
++}
++
++/// A handle whose call has ended before it began.
++fn ended_handle(reason: String) -> CallHandle {
++    let (commands, _unused) = mpsc::unbounded_channel();
++    let (updates_sender, updates) = mpsc::unbounded_channel();
++    let video = VideoHub::new(updates_sender.clone());
++    let _ = updates_sender.send(CallUpdate::State(CallState::Ended { reason: EndReason::Failed(reason) }));
++    CallHandle { commands, updates, video }
++}
++
++impl Backend for NativeBackend {
++    fn start_call(&self, spec: CallSpec, kind: StartKind) -> CallHandle {
++        let Some(engine) = self.engine() else {
++            return ended_handle(self.not_ready());
++        };
++        match kind {
++            StartKind::Audio => engine.start_call(spec),
++            StartKind::Video => engine.start_video_call(spec),
++            StartKind::Consult => engine.start_consult(spec),
++        }
++    }
++
++    async fn accept_ring(&self, ring_id: u64, mode: AcceptMode) -> Option<CallHandle> {
++        self.engine()?.accept_ring(ring_id, mode).await
++    }
++
++    fn decline_ring(&self, ring_id: u64) {
++        if let Some(engine) = self.engine() {
++            engine.decline_ring(ring_id);
++        }
++    }
++
++    fn drop_ring(&self, ring_id: u64) {
++        if let Some(engine) = self.engine() {
++            engine.drop_ring(ring_id);
++        }
++    }
++
++    fn set_default_camera(&self, camera: DeviceChoice) {
++        self.defaults.lock().expect("defaults lock").camera = camera.clone();
++        if let Some(engine) = self.engine() {
++            engine.set_default_camera(camera);
++        }
++    }
++
++    fn set_default_mic(&self, mic: MicSettings) {
++        self.defaults.lock().expect("defaults lock").mic = mic;
++        if let Some(engine) = self.engine() {
++            engine.set_default_mic(mic);
++        }
++    }
++
++    async fn resolve_meeting(&self, meeting_data: serde_json::Value) -> Result<MeetingTarget, String> {
++        let Some(engine) = self.engine() else {
++            return Err(self.not_ready());
++        };
++        engine.resolve_meeting(&meeting_data).await.map_err(|error| error.to_string())
++    }
++
++    async fn stop(&self) {
++        if let Some(engine) = self.engine() {
++            engine.stop().await;
++        }
++    }
++}
++
++/// Starts the engine in the background on two sessions over `transport` (the pair the launcher
++/// builds: one for the engine, one that polls) and returns the backend plus the engine's event
++/// stream. The events outlive restarts of the engine.
++pub fn spawn_engine(
++    transport: Arc<dyn Transport>,
++    ringable: bool,
++) -> (NativeBackend, mpsc::UnboundedReceiver<EngineEvent>) {
++    let (engine_sender, engine) = watch::channel(None);
++    let (reason_sender, reason) = watch::channel(String::new());
++    let defaults = Arc::new(Mutex::new(Defaults {
++        camera: DeviceChoice::SystemDefault,
++        mic: MicSettings::default(),
++    }));
++    let (events_sender, events) = mpsc::unbounded_channel();
++    let backend = NativeBackend { engine, defaults: defaults.clone(), reason };
++    tokio::spawn(async move {
++        let mut failures = 0usize;
++        loop {
++            match start_once(&transport, ringable).await {
++                Ok((started, mut stream)) => {
++                    failures = 0;
++                    {
++                        let defaults = defaults.lock().expect("defaults lock");
++                        started.set_default_camera(defaults.camera.clone());
++                        started.set_default_mic(defaults.mic);
++                    }
++                    let _ = reason_sender.send(String::new());
++                    eprintln!("web-backend: call engine ready");
++                    engine_sender.send_replace(Some(started));
++                    while let Some(event) = stream.recv().await {
++                        if events_sender.send(event).is_err() {
++                            return;
++                        }
++                    }
++                    engine_sender.send_replace(None);
++                    let _ = reason_sender.send("the engine stopped".into());
++                    eprintln!("web-backend: call engine stopped, restarting");
++                }
++                Err(message) => {
++                    let delay = START_RETRY_STEPS.get(failures).copied().unwrap_or(START_RETRY_STEADY);
++                    failures += 1;
++                    eprintln!("web-backend: call engine did not start ({message}); retrying in {}s", delay.as_secs());
++                    let _ = reason_sender.send(message);
++                    tokio::time::sleep(delay).await;
++                }
++            }
++        }
++    });
++    (backend, events)
++}
++
++async fn start_once(
++    transport: &Arc<dyn Transport>,
++    ringable: bool,
++) -> Result<(CallEngine, mpsc::UnboundedReceiver<EngineEvent>), String> {
++    let session = Session::with_transport(transport.clone(), SessionConfig::for_app())
++        .await
++        .map_err(|error| error.to_string())?;
++    let poll_session = Session::with_transport(transport.clone(), SessionConfig::for_app())
++        .await
++        .map_err(|error| error.to_string())?;
++    let config = EngineConfig { ringable, wait_for_background: true, ..EngineConfig::default() };
++    CallEngine::start(session, poll_session, config).await.map_err(|error| error.to_string())
++}
+diff --git a/crates/web-backend/src/realtime.rs b/crates/web-backend/src/realtime.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..92bd6861f716f2be0f8d0863cd8c82b9560dcd07
+--- /dev/null
++++ b/crates/web-backend/src/realtime.rs
+@@ -0,0 +1,297 @@
++//! Real-time events for the browser: the backend subscribes natively (the Trouter socket, token
++//! in Rust, `chatsvc::Realtime`) and forwards the already decoded [`RealtimeEvent`]s as
++//! Server-Sent Events. Wire and routes: `chatsvc::bridge`.
++//!
++//! One stream per `POST /bridge/realtime/open`, read by exactly one `GET .../events` client. The
++//! stream is closed when that client goes away, when it never came, or on `.../stop`; the browser
++//! treats that as the socket ending and opens a new one, as the native app's restart loops do.
++//!
++//! TODO(realtime-callbacks): the call engine's own Trouter client (callbacks, ringing) stays
++//! inside the engine; no route exposes it. TODO(realtime-liveness): `Liveness::confirm` has no
++//! route yet.
++
++use std::collections::HashMap;
++use std::convert::Infallible;
++use std::future::Future;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Arc, Mutex};
++use std::time::Duration;
++
++use axum::Router;
++use axum::body::Bytes;
++use axum::extract::{Path, State};
++use axum::http::{HeaderMap, StatusCode};
++use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
++use axum::response::{IntoResponse, Response};
++use axum::routing::{get, post};
++use chatsvc::RealtimeEvent;
++use chatsvc::bridge::{RealtimeActivity, RealtimeOpen, RealtimeOpened};
++use futures_util::stream::{self, Stream};
++use session::App;
++use tokio::sync::mpsc;
++
++use crate::session_routes::{json_body, json_response};
++
++/// At most this many streams at once; the app opens one per org plus one for personal.
++pub const MAX_STREAMS: usize = 8;
++/// A stream nobody reads is closed after this long.
++pub const FIRST_READER_WAIT: Duration = Duration::from_secs(30);
++const QUEUE: usize = 1024;
++
++/// One open real-time connection, as the hub drives it.
++pub trait Source: Send + 'static {
++    fn recv(&mut self) -> impl Future<Output = Option<RealtimeEvent>> + Send;
++    fn set_activity(&self, active: bool);
++    fn resend(&self);
++    fn stop(self) -> impl Future<Output = ()> + Send;
++}
++
++pub trait Opener: Clone + Send + Sync + 'static {
++    type Source: Source;
++    fn open(
++        &self,
++        app: App,
++        tenant: Option<String>,
++        initially_active: bool,
++    ) -> impl Future<Output = Result<Self::Source, String>> + Send;
++}
++
++enum Control {
++    Activity(bool),
++    Resend,
++    Stop,
++}
++
++struct Entry {
++    control: mpsc::UnboundedSender<Control>,
++    events: Option<mpsc::Receiver<RealtimeEvent>>,
++    /// Set once a client has taken `events`.
++    attached: Arc<AtomicBool>,
++}
++
++pub struct Hub<O: Opener> {
++    opener: O,
++    streams: Arc<Mutex<HashMap<String, Entry>>>,
++}
++
++impl<O: Opener> Clone for Hub<O> {
++    fn clone(&self) -> Self {
++        Hub { opener: self.opener.clone(), streams: self.streams.clone() }
++    }
++}
++
++impl<O: Opener> Hub<O> {
++    pub fn new(opener: O) -> Self {
++        Hub { opener, streams: Arc::default() }
++    }
++
++    pub fn open_streams(&self) -> usize {
++        self.streams.lock().expect("streams lock").len()
++    }
++
++    pub fn router(&self) -> Router {
++        Router::new()
++            .route("/bridge/realtime/open", post(open::<O>))
++            .route("/bridge/realtime/{id}/events", get(events::<O>))
++            .route("/bridge/realtime/{id}/{action}", post(action::<O>))
++            .with_state(self.clone())
++    }
++
++    pub async fn open(&self, request: RealtimeOpen) -> Result<String, (StatusCode, String)> {
++        let app = match request.app.as_str() {
++            "teams" => App::Teams,
++            // TODO(personal): see `session_routes::script`.
++            "personal" => {
++                return Err((StatusCode::NOT_IMPLEMENTED, "personal Teams is not served by this backend".into()));
++            }
++            _ => return Err((StatusCode::BAD_REQUEST, "unknown app".into())),
++        };
++        if self.open_streams() >= MAX_STREAMS {
++            return Err((StatusCode::TOO_MANY_REQUESTS, "too many real-time streams".into()));
++        }
++        let source = self
++            .opener
++            .open(app, request.tenant, request.initially_active)
++            .await
++            .map_err(|message| (StatusCode::BAD_GATEWAY, message))?;
++        let id = uuid::Uuid::new_v4().simple().to_string();
++        let (control, controls) = mpsc::unbounded_channel();
++        let (sender, receiver) = mpsc::channel(QUEUE);
++        let attached = Arc::new(AtomicBool::new(false));
++        self.streams
++            .lock()
++            .expect("streams lock")
++            .insert(id.clone(), Entry { control, events: Some(receiver), attached: attached.clone() });
++        let streams = self.streams.clone();
++        let task_id = id.clone();
++        tokio::spawn(async move {
++            pump(source, controls, sender, attached).await;
++            streams.lock().expect("streams lock").remove(&task_id);
++        });
++        Ok(id)
++    }
++
++    fn control(&self, id: &str, control: Control) -> bool {
++        self.streams
++            .lock()
++            .expect("streams lock")
++            .get(id)
++            .is_some_and(|entry| entry.control.send(control).is_ok())
++    }
++}
++
++async fn pump<S: Source>(
++    mut source: S,
++    mut controls: mpsc::UnboundedReceiver<Control>,
++    events: mpsc::Sender<RealtimeEvent>,
++    attached: Arc<AtomicBool>,
++) {
++    let first_reader = tokio::time::sleep(FIRST_READER_WAIT);
++    tokio::pin!(first_reader);
++    loop {
++        tokio::select! {
++            event = source.recv() => {
++                let Some(event) = event else { break };
++                // A reader that cannot keep up would miss events silently; it is told instead
++                // by the stream ending, and opens a new one (the app resyncs on a new stream).
++                if events.try_send(event).is_err() {
++                    break;
++                }
++            }
++            control = controls.recv() => match control {
++                Some(Control::Activity(active)) => source.set_activity(active),
++                Some(Control::Resend) => source.resend(),
++                Some(Control::Stop) | None => break,
++            },
++            _ = events.closed() => break,
++            _ = &mut first_reader, if !attached.load(Ordering::SeqCst) => {
++                if !attached.load(Ordering::SeqCst) {
++                    break;
++                }
++            }
++        }
++    }
++    source.stop().await;
++}
++
++async fn open<O: Opener>(State(hub): State<Hub<O>>, headers: HeaderMap, body: Bytes) -> Response {
++    let request = match json_body::<RealtimeOpen>(&headers, &body) {
++        Ok(request) => request,
++        Err(response) => return response,
++    };
++    match hub.open(request).await {
++        Ok(id) => json_response(StatusCode::OK, &RealtimeOpened { id }),
++        Err((status, message)) => (status, message).into_response(),
++    }
++}
++
++/// Stops the stream when the reader's response is dropped.
++struct StopOnDrop(mpsc::UnboundedSender<Control>);
++
++impl Drop for StopOnDrop {
++    fn drop(&mut self) {
++        let _ = self.0.send(Control::Stop);
++    }
++}
++
++async fn events<O: Opener>(
++    State(hub): State<Hub<O>>,
++    Path(id): Path<String>,
++) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>, (StatusCode, &'static str)> {
++    let (receiver, guard) = {
++        let mut streams = hub.streams.lock().expect("streams lock");
++        let entry = streams.get_mut(&id).ok_or((StatusCode::NOT_FOUND, "no such stream"))?;
++        let receiver = entry.events.take().ok_or((StatusCode::CONFLICT, "stream already has a reader"))?;
++        entry.attached.store(true, Ordering::SeqCst);
++        (receiver, StopOnDrop(entry.control.clone()))
++    };
++    let stream = stream::unfold((receiver, guard), |(mut receiver, guard)| async move {
++        let event = receiver.recv().await?;
++        let data = serde_json::to_string(&event).unwrap_or_else(|_| "null".to_owned());
++        Some((Ok(SseEvent::default().data(data)), (receiver, guard)))
++    });
++    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
++}
++
++async fn action<O: Opener>(
++    State(hub): State<Hub<O>>,
++    Path((id, action)): Path<(String, String)>,
++    headers: HeaderMap,
++    body: Bytes,
++) -> Response {
++    let control = match action.as_str() {
++        "activity" => match json_body::<RealtimeActivity>(&headers, &body) {
++            Ok(activity) => Control::Activity(activity.active),
++            Err(response) => return response,
++        },
++        "resend" => Control::Resend,
++        "stop" => Control::Stop,
++        _ => return (StatusCode::NOT_FOUND, "no such action").into_response(),
++    };
++    if hub.control(&id, control) {
++        json_response(StatusCode::OK, &serde_json::json!({}))
++    } else {
++        (StatusCode::NOT_FOUND, "no such stream").into_response()
++    }
++}
++
++/// The native source: `chatsvc::Realtime` on the backend's session.
++pub mod native {
++    use chatsvc::{Realtime, RealtimeConfig};
++    use session::Session;
++
++    use super::*;
++
++    #[derive(Clone)]
++    pub struct NativeOpener {
++        pub session: Session,
++    }
++
++    pub struct NativeSource(Realtime);
++
++    impl Opener for NativeOpener {
++        type Source = NativeSource;
++
++        async fn open(
++            &self,
++            app: App,
++            tenant: Option<String>,
++            initially_active: bool,
++        ) -> Result<NativeSource, String> {
++            debug_assert_eq!(app, App::Teams);
++            let session = match tenant.as_deref() {
++                Some(tenant) => self.session.in_tenant(tenant).with_independent_page_queue(),
++                None => self.session.with_independent_page_queue(),
++            };
++            let config = RealtimeConfig {
++                // The native socket, whatever `TEAMS_PAGE_TROUTER` says: the page runner needs
++                // a tab the browser build never offers events from.
++                native: true,
++                initially_active,
++                ..RealtimeConfig::default()
++            };
++            Realtime::start_with(&session, config)
++                .await
++                .map(NativeSource)
++                .map_err(|error| error.to_string())
++        }
++    }
++
++    impl Source for NativeSource {
++        async fn recv(&mut self) -> Option<RealtimeEvent> {
++            self.0.recv().await
++        }
++
++        fn set_activity(&self, active: bool) {
++            self.0.set_activity(active);
++        }
++
++        fn resend(&self) {
++            self.0.resend_activity();
++        }
++
++        async fn stop(self) {
++            self.0.stop().await;
++        }
++    }
++}
+diff --git a/crates/web-backend/src/session_routes.rs b/crates/web-backend/src/session_routes.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..53bab3aa31113bd97478dcd385d8c25ea6b56c92
+--- /dev/null
++++ b/crates/web-backend/src/session_routes.rs
+@@ -0,0 +1,235 @@
++//! `POST /bridge/request`, `POST /bridge/script` and `GET /bridge/health`: the browser's
++//! `Session` served by the native one. Wire types: `session::bridge_wire`.
++
++use std::collections::HashSet;
++use std::sync::Arc;
++use std::time::Duration;
++
++use axum::Router;
++use axum::body::Bytes;
++use axum::extract::State;
++use axum::http::{HeaderMap, StatusCode, header};
++use axum::response::{IntoResponse, Response};
++use axum::routing::{get, post};
++use serde::Serialize;
++use serde::de::DeserializeOwned;
++use serde_json::Value;
++use session::bridge_wire::{
++    BRIDGE_PROTOCOL, BridgeRequest, Health, ScriptKind, ScriptRequest, ScriptResult, WireFailure,
++    WireResult,
++};
++use session::trusted_url::may_carry_credentials;
++use session::{App, NestedApp, Session, Transport};
++use url::{Host, Url};
++
++const HEALTH_WAIT: Duration = Duration::from_secs(3);
++/// Larger than the 60 MiB the session itself allows for a download, as base64 inside JSON.
++pub const MAX_BODY_BYTES: usize = 96 * 1024 * 1024;
++
++#[derive(Clone)]
++pub struct SessionApi {
++    inner: Arc<Inner>,
++}
++
++struct Inner {
++    session: Session,
++    transport: Arc<dyn Transport>,
++    scripts: HashSet<&'static str>,
++    nested_apps: Vec<NestedApp>,
++}
++
++impl SessionApi {
++    pub fn new(
++        session: Session,
++        transport: Arc<dyn Transport>,
++        scripts: Vec<&'static str>,
++        nested_apps: Vec<NestedApp>,
++    ) -> Self {
++        SessionApi {
++            inner: Arc::new(Inner {
++                session,
++                transport,
++                scripts: scripts.into_iter().collect(),
++                nested_apps,
++            }),
++        }
++    }
++
++    pub fn session(&self) -> &Session {
++        &self.inner.session
++    }
++
++    pub fn router(&self) -> Router {
++        Router::new()
++            .route("/bridge/request", post(request))
++            .route("/bridge/script", post(script))
++            .route("/bridge/health", get(health))
++            .with_state(self.clone())
++    }
++
++    fn session_for(&self, tenant: Option<&str>) -> Result<Session, Response> {
++        match tenant {
++            None => Ok(self.inner.session.clone()),
++            Some(tenant) if valid_tenant(tenant) => Ok(self.inner.session.in_tenant(tenant)),
++            Some(_) => Err(refuse(StatusCode::BAD_REQUEST, "tenant is not a tenant id")),
++        }
++    }
++}
++
++fn valid_tenant(tenant: &str) -> bool {
++    (8..=64).contains(&tenant.len())
++        && tenant
++            .bytes()
++            .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
++}
++
++fn refuse(status: StatusCode, message: &str) -> Response {
++    (status, message.to_owned()).into_response()
++}
++
++pub(crate) fn json_response<T: Serialize>(status: StatusCode, value: &T) -> Response {
++    match serde_json::to_vec(value) {
++        Ok(body) => (status, [(header::CONTENT_TYPE, "application/json")], body).into_response(),
++        Err(error) => refuse(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
++    }
++}
++
++fn failure(error: &session::Error) -> Response {
++    let failure = WireFailure::from(error);
++    let status = StatusCode::from_u16(failure.http_status()).unwrap_or(StatusCode::BAD_GATEWAY);
++    json_response(status, &failure)
++}
++
++/// A cross-site form post cannot set this type without a CORS preflight the server never
++/// answers, so a page on another origin cannot drive the session through the browser.
++pub(crate) fn json_body<T: DeserializeOwned>(headers: &HeaderMap, body: &Bytes) -> Result<T, Response> {
++    let json = headers
++        .get(header::CONTENT_TYPE)
++        .and_then(|value| value.to_str().ok())
++        .is_some_and(|value| value.starts_with("application/json"));
++    if !json {
++        return Err(refuse(
++            StatusCode::UNSUPPORTED_MEDIA_TYPE,
++            "content-type must be application/json",
++        ));
++    }
++    serde_json::from_slice(body).map_err(|error| refuse(StatusCode::BAD_REQUEST, &error.to_string()))
++}
++
++/// An anonymous request carries no credentials, so the session does not check its host. This
++/// server would still fetch whatever it is told to: keep it to public https names, so the
++/// backend cannot be pointed at loopback or the local network by name or by address literal.
++/// (A name that resolves to a private address is not caught here; see `docs/web-backend.md`.)
++pub fn anonymous_target_allowed(raw: &str) -> bool {
++    let Ok(url) = Url::parse(raw) else { return false };
++    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() || url.port().is_some() {
++        return false;
++    }
++    let Some(Host::Domain(name)) = url.host() else { return false };
++    let name = name.to_ascii_lowercase();
++    name.contains('.')
++        && ![".local", ".localhost", ".internal", ".lan", ".home.arpa", ".corp", ".intranet"]
++            .iter()
++            .any(|suffix| name.ends_with(suffix))
++}
++
++async fn request(State(api): State<SessionApi>, headers: HeaderMap, body: Bytes) -> Response {
++    let wire = match json_body::<BridgeRequest<'static>>(&headers, &body) {
++        Ok(wire) => wire,
++        Err(response) => return response,
++    };
++    let session = match api.session_for(wire.tenant.as_deref()) {
++        Ok(session) => session,
++        Err(response) => return response,
++    };
++    let scope = match wire.scope.into_scope(&api.inner.nested_apps) {
++        Ok(scope) => scope,
++        Err(message) => return refuse(StatusCode::FORBIDDEN, &message),
++    };
++    let request = match wire.request.into_request() {
++        Ok(request) => request,
++        Err(message) => return refuse(StatusCode::BAD_REQUEST, &message),
++    };
++    // The session refuses a credentialed request to a host outside Microsoft's and answers it with
++    // status 0, as the browser's own `Session` does; the anonymous case is checked here.
++    if request.anonymous && !anonymous_target_allowed(&request.url) && !may_carry_credentials(&request.url) {
++        return refuse(StatusCode::FORBIDDEN, "anonymous requests go to public https hosts only");
++    }
++    match session.batch(&[request], &scope).await {
++        Ok(mut answers) if answers.len() == 1 => {
++            json_response(StatusCode::OK, &WireResult::from(answers.remove(0)))
++        }
++        Ok(_) => refuse(StatusCode::BAD_GATEWAY, "session answered another number of results"),
++        Err(error) => failure(&error),
++    }
++}
++
++/// Every URL a script is told to fetch must be one the session would attach credentials to.
++fn urls_are_trusted(args: &Value) -> bool {
++    match args {
++        Value::Object(map) => map.iter().all(|(key, value)| match (key.as_str(), value) {
++            ("url" | "base", Value::String(text)) => may_carry_credentials(text),
++            _ => urls_are_trusted(value),
++        }),
++        Value::Array(items) => items.iter().all(urls_are_trusted),
++        _ => true,
++    }
++}
++
++async fn script(State(api): State<SessionApi>, headers: HeaderMap, body: Bytes) -> Response {
++    let wire = match json_body::<ScriptRequest>(&headers, &body) {
++        Ok(wire) => wire,
++        Err(response) => return response,
++    };
++    if !api.inner.scripts.contains(wire.body.as_str()) {
++        return refuse(StatusCode::FORBIDDEN, "script is not one this backend runs");
++    }
++    if !urls_are_trusted(&wire.args) {
++        return refuse(StatusCode::FORBIDDEN, "script argument names a host outside Microsoft's");
++    }
++    let app = match wire.app.as_str() {
++        "teams" => App::Teams,
++        // TODO(personal): the backend holds a work session only; a personal tab needs its own
++        // session (SessionConfig::for_personal) and a second browser profile.
++        "personal" => return refuse(StatusCode::NOT_IMPLEMENTED, "personal Teams is not served by this backend"),
++        _ => return refuse(StatusCode::BAD_REQUEST, "unknown app"),
++    };
++    let session = match api.session_for(wire.tenant.as_deref()) {
++        Ok(session) => session,
++        Err(response) => return response,
++    };
++    let extra = Duration::from_millis(wire.extra_ms.min(30 * 60 * 1000));
++    let outcome = match wire.kind {
++        ScriptKind::Page => session.run_page_script_allowing(app, &wire.body, &wire.args, extra).await,
++        ScriptKind::Token => {
++            let Some(scope) = wire.scope else {
++                return refuse(StatusCode::BAD_REQUEST, "a token script needs a scope");
++            };
++            let scope = match scope.into_scope(&api.inner.nested_apps) {
++                Ok(scope) => scope,
++                Err(message) => return refuse(StatusCode::FORBIDDEN, &message),
++            };
++            session
++                .run_with_token_allowing(app, &scope, &wire.body, &wire.args, wire.force_refresh, extra)
++                .await
++        }
++    };
++    match outcome {
++        Ok(value) => json_response(StatusCode::OK, &ScriptResult { value }),
++        Err(error) => failure(&error),
++    }
++}
++
++async fn health(State(api): State<SessionApi>) -> Response {
++    let state = match tokio::time::timeout(HEALTH_WAIT, api.inner.transport.diagnose()).await {
++        Err(_) => "browser did not answer".to_owned(),
++        Ok(Err(error)) => format!("browser unreachable: {error}"),
++        Ok(Ok(diagnosis)) if diagnosis.login_pending => "sign-in needed".to_owned(),
++        Ok(Ok(diagnosis)) if !diagnosis.app_tab_open => "no Teams tab open".to_owned(),
++        Ok(Ok(_)) => "ready".to_owned(),
++    };
++    json_response(
++        StatusCode::OK,
++        &Health { ok: state == "ready", protocol: BRIDGE_PROTOCOL, session: state },
++    )
++}
+diff --git a/crates/web-backend/src/tests.rs b/crates/web-backend/src/tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ecc668cebd8ac7cb3436f9995f1c51eb0f5d075b
+--- /dev/null
++++ b/crates/web-backend/src/tests.rs
+@@ -0,0 +1,180 @@
++use super::*;
++use axum::body::Body;
++use axum::http::Request as HttpRequest;
++use calling_wire::video_frame::VideoHub;
++use tower::ServiceExt;
++
++/// A backend with no engine: it hands out call handles whose far ends the test holds.
++#[derive(Clone, Default)]
++struct Fake {
++    started: Arc<Mutex<Vec<(CallSpec, StartKind)>>>,
++    far_ends: Arc<Mutex<Vec<FarEnd>>>,
++}
++
++struct FarEnd {
++    commands: mpsc::UnboundedReceiver<CallCommand>,
++    updates: mpsc::UnboundedSender<CallUpdate>,
++    video: Arc<VideoHub>,
++}
++
++fn handle() -> (CallHandle, FarEnd) {
++    let (commands, command_receiver) = mpsc::unbounded_channel();
++    let (update_sender, updates) = mpsc::unbounded_channel();
++    let video = VideoHub::new(update_sender.clone());
++    (
++        CallHandle { commands, updates, video: video.clone() },
++        FarEnd { commands: command_receiver, updates: update_sender, video },
++    )
++}
++
++impl Backend for Fake {
++    fn start_call(&self, spec: CallSpec, kind: StartKind) -> CallHandle {
++        self.started.lock().unwrap().push((spec, kind));
++        let (handle, far) = handle();
++        self.far_ends.lock().unwrap().push(far);
++        handle
++    }
++    async fn accept_ring(&self, ring_id: u64, _mode: AcceptMode) -> Option<CallHandle> {
++        (ring_id == 7).then(|| {
++            let (handle, far) = handle();
++            self.far_ends.lock().unwrap().push(far);
++            handle
++        })
++    }
++    fn decline_ring(&self, _ring_id: u64) {}
++    fn drop_ring(&self, _ring_id: u64) {}
++    fn set_default_camera(&self, _camera: DeviceChoice) {}
++    fn set_default_mic(&self, _mic: MicSettings) {}
++    async fn resolve_meeting(&self, _data: serde_json::Value) -> Result<MeetingTarget, String> {
++        Err("no meeting".into())
++    }
++    async fn stop(&self) {}
++}
++
++async fn post(bridge: &Bridge<Fake>, content_type: &str, body: String) -> (StatusCode, String) {
++    let response = bridge
++        .router()
++        .oneshot(
++            HttpRequest::post("/bridge/call/command")
++                .header(header::CONTENT_TYPE, content_type)
++                .body(Body::from(body))
++                .unwrap(),
++        )
++        .await
++        .unwrap();
++    let status = response.status();
++    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
++    (status, String::from_utf8(bytes.to_vec()).unwrap())
++}
++
++fn json(request: &Request) -> String {
++    serde_json::to_string(request).unwrap()
++}
++
++#[tokio::test]
++async fn a_post_must_declare_json() {
++    let bridge = Bridge::new(Fake::default());
++    let (status, _) = post(&bridge, "text/plain", json(&Request::Stop)).await;
++    assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
++}
++
++#[tokio::test]
++async fn garbage_is_a_bad_request() {
++    let bridge = Bridge::new(Fake::default());
++    let (status, _) = post(&bridge, "application/json", "{\"nope\":1}".into()).await;
++    assert_eq!(status, StatusCode::BAD_REQUEST);
++}
++
++#[tokio::test]
++async fn commands_reach_the_call_in_order_and_updates_replay_to_a_late_client() {
++    let fake = Fake::default();
++    let bridge = Bridge::new(fake.clone());
++    let (status, body) = post(
++        &bridge,
++        "application/json",
++        json(&Request::StartCall { call_id: 5, spec: CallSpec::Echo, kind: StartKind::Video }),
++    )
++    .await;
++    assert_eq!(status, StatusCode::OK);
++    assert_eq!(serde_json::from_str::<Reply>(&body).unwrap(), Reply::Ok);
++    assert_eq!(fake.started.lock().unwrap().as_slice(), [(CallSpec::Echo, StartKind::Video)]);
++
++    for command in [CallCommand::Mute(calling_wire::mute::MuteCommand::Mute), CallCommand::Hangup] {
++        post(&bridge, "application/json", json(&Request::Call { call_id: 5, command })).await;
++    }
++    let mut far = fake.far_ends.lock().unwrap().remove(0);
++    assert_eq!(far.commands.recv().await, Some(CallCommand::Mute(calling_wire::mute::MuteCommand::Mute)));
++    assert_eq!(far.commands.recv().await, Some(CallCommand::Hangup));
++
++    far.updates.send(CallUpdate::Muted(true)).unwrap();
++    far.updates.send(CallUpdate::Levels { local: 0.1, remote: 0.2 }).unwrap();
++    far.updates.send(CallUpdate::Muted(false)).unwrap();
++    // Let the pump run.
++    for _ in 0..20 {
++        tokio::task::yield_now().await;
++    }
++    let snapshot = bridge.snapshot();
++    assert_eq!(snapshot[0], Event::Hello { protocol: PROTOCOL_VERSION });
++    // Latest state wins and meters are not replayed.
++    assert_eq!(
++        snapshot[1..],
++        [Event::Call { call_id: 5, update: CallUpdate::Muted(false) }]
++    );
++}
++
++#[tokio::test]
++async fn unknown_calls_are_refused() {
++    let bridge = Bridge::new(Fake::default());
++    let (_, body) = post(
++        &bridge,
++        "application/json",
++        json(&Request::Call { call_id: 9, command: CallCommand::Hangup }),
++    )
++    .await;
++    assert!(matches!(serde_json::from_str::<Reply>(&body).unwrap(), Reply::Error { .. }));
++}
++
++#[tokio::test]
++async fn accepting_a_ring_reports_whether_a_call_started() {
++    let bridge = Bridge::new(Fake::default());
++    for (ring_id, started) in [(7, true), (8, false)] {
++        let reply = bridge.handle(Request::AcceptRing { call_id: 1, ring_id, mode: AcceptMode::Audio }).await;
++        assert_eq!(reply, Reply::Accepted { started });
++    }
++}
++
++#[tokio::test]
++async fn video_is_announced_as_a_stream_and_the_pixels_stay_behind() {
++    let fake = Fake::default();
++    let bridge = Bridge::new(fake.clone());
++    let mut events = bridge.inner.events.subscribe();
++    bridge.handle(Request::StartCall { call_id: 2, spec: CallSpec::Echo, kind: StartKind::Audio }).await;
++    let far = fake.far_ends.lock().unwrap().remove(0);
++    let key = VideoKey::Person("8:orgid:a".into());
++    far.video.publish(key.clone(), VideoPicture::solid(2, 2, 0, 0, 0));
++    for _ in 0..20 {
++        tokio::task::yield_now().await;
++    }
++    let mut announced = None;
++    while let Ok(event) = events.try_recv() {
++        match event {
++            Event::RemoteVideo { call_id: 2, key: k, stream } => announced = Some((k, stream)),
++            Event::Call { update: CallUpdate::VideoReady, .. } => panic!("the doorbell is internal"),
++            _ => {}
++        }
++    }
++    assert_eq!(announced, Some((key.clone(), Some("2/person/8:orgid:a".to_owned()))));
++    assert!(far.video.drain().is_empty(), "the bridge consumed the frame");
++    // A late client is told about the live stream.
++    assert!(bridge.snapshot().contains(&Event::RemoteVideo {
++        call_id: 2,
++        key,
++        stream: Some("2/person/8:orgid:a".into())
++    }));
++}
++
++#[test]
++fn stream_ids_are_stable() {
++    assert_eq!(stream_id(3, &VideoKey::Person("8:orgid:x".into())), "3/person/8:orgid:x");
++    assert_eq!(stream_id(3, &VideoKey::Screen), "3/screen");
++}
