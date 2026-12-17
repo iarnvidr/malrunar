@@ -8,4 +8,4 @@
 #   COPY --link --from=ghcr.io/iarnvidr/console-apps:<tag> / /
 FROM scratch AS component
 COPY --link LICENSE README.md manifest.json /opt/malrunar/console-apps/
-COPY --link flectar.py flectar_jmap.py flectar_caldav.py flectar_mirror.py rteams.py bundle_serve.py console_apps_host.py /opt/malrunar/console-apps/
+COPY --link flectar.py flectar_jmap.py flectar_caldav.py flectar_mirror.py rteams.py bundle_serve.py console_apps_host.py cache_mcp.py flectar_files.py /opt/malrunar/console-apps/

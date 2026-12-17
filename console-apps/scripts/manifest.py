@@ -12,7 +12,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 MODULES = ("flectar.py", "flectar_jmap.py", "flectar_caldav.py", "flectar_mirror.py", "rteams.py", "bundle_serve.py",
-           "console_apps_host.py")
+           "console_apps_host.py", "cache_mcp.py", "flectar_files.py")
 
 
 def build():

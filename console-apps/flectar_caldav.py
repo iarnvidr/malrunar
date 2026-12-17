@@ -78,7 +78,60 @@ def _call(method, path, body=None, timeout=90):
         raise RuntimeError("%s %s -> %s %s" % (method, path, exc.code, text[:200]))
 
 
+MIRROR = None               # the flectar_mirror.Mirror that holds the calendar copy; None reads the console every time
+WROTE_UNTIL = [0.0]         # after a write the console is read for a while (the copy catches up with the next sync)
+WRITE_BYPASS = 0       # the write went into the mirror's copy itself (write-through); raise to read the console for a while instead
+
+
+def set_mirror(m):
+    global MIRROR
+    MIRROR = m
+
+
+def _mirrored():
+    m = MIRROR
+    return m if m is not None and m.calendar_synced() else None
+
+
+def wrote():
+    """A write went through: read the console directly for a while and have the copy synced."""
+    _cache["at"] = 0
+    WROTE_UNTIL[0] = time.time() + WRITE_BYPASS
+    if MIRROR is not None:
+        MIRROR.calendar_dirty()
+
+
 def calendars(force=False):
+    """The calendars: from the mirror's copy once it has one (the console is read by its sync), else live."""
+    m = _mirrored()
+    if m is not None and not force and time.time() >= WROTE_UNTIL[0]:
+        return m.calendar_list()
+    try:
+        return live_calendars(force)
+    except Exception:
+        if m is not None:
+            return m.calendar_list()    # the console cannot be reached: what was last copied
+        raise
+
+
+def events(force=False):
+    m = _mirrored()
+    if m is not None and not force and time.time() >= WROTE_UNTIL[0]:
+        return m.calendar_events()
+    try:
+        return live_events(force)
+    except Exception:
+        if m is not None:
+            return m.calendar_events()
+        raise
+
+
+def live_events_between(start, end):
+    """The console's events between two ISO times (at most a year apart): what the mirror's sync reads."""
+    return _call("GET", "/api/calendar/events?start=%s&end=%s" % (start, end)).get("events", [])
+
+
+def live_calendars(force=False):
     if not force and _cals["list"] and time.time() - _cals["at"] < 60:
         return _cals["list"]
     st = _call("GET", "/api/calendar/status")
@@ -87,7 +140,7 @@ def calendars(force=False):
     return _cals["list"]
 
 
-def events(force=False):
+def live_events(force=False):
     if not force and _cache["events"] and time.time() - _cache["at"] < 20:
         return _cache["events"]
     now = dt.datetime.now(dt.timezone.utc)
@@ -364,8 +417,10 @@ def handle(method, path, headers, body):
         else:
             payload["calendarId"] = cal["id"]
             res = _call("POST", "/api/calendar/events", payload)
-        _cache["at"] = 0
+        wrote()
         new = res.get("event") or {}
+        if MIRROR is not None and new:
+            MIRROR.put_event(new)       # write-through: the copy has it before the request answers
         loc = event_href(cal["id"], new.get("key") or key or "")
         return 204 if ev else 201, b"", "text/plain", {"ETag": etag_of(new) if new else '"x"', "Location": loc}
 
@@ -376,7 +431,9 @@ def handle(method, path, headers, body):
         if not cal or not cal.get("writable"):
             return 403, b"read-only calendar", "text/plain", {}
         _call("POST", "/api/calendar/events/%s/delete" % urllib.parse.quote(ev["key"], safe=""), {})
-        _cache["at"] = 0
+        if MIRROR is not None:
+            MIRROR.delete_event(ev.get("calendarId"), ev["key"])
+        wrote()
         return 204, b"", "text/plain", {}
 
     return 405, b"", "text/plain", {}

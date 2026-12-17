@@ -338,6 +338,24 @@ async def well_known(request):
     return await jmap(request)
 
 
+def _number(name, default, kind=int):
+    """A numeric setting; an unreadable value is the default."""
+    try:
+        return kind(host.setting(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+class _Threaded:
+    """Gives a helper that runs in its own thread the stop() the app's cleanup awaits."""
+
+    def __init__(self, helper):
+        self.helper = helper
+
+    async def stop(self):
+        await asyncio.to_thread(self.helper.stop)
+
+
 def mirror_enabled():
     return host.setting("FLECTAR_MIRROR", "1") != "0"
 
@@ -351,27 +369,57 @@ async def start_mirror(app):
     client = app[mail.CLIENT]
     await asyncio.to_thread(_ensure_configured, app)
     legacy = flectar_jmap._load(cfg["bridge_dir"] / "snapshot.json", None)
-    mirror = await asyncio.to_thread(flectar_mirror.Mirror, cfg["bridge_dir"] / "mirror.sqlite3", flectar_jmap.email_id,
-                                     flectar_jmap.default_window, legacy)
+    mirror = await asyncio.to_thread(
+        flectar_mirror.Mirror, cfg["bridge_dir"] / "mirror.sqlite3", flectar_jmap.email_id, flectar_jmap.default_window, legacy,
+        body_days=_number("FLECTAR_BODY_DAYS", flectar_mirror.BODY_DAYS), body_bytes=_number("FLECTAR_BODY_BYTES", flectar_mirror.BODY_BYTES),
+        attachment_bytes=_number("FLECTAR_ATTACHMENT_BYTES", flectar_mirror.ATTACHMENT_BYTES),
+        stale_after=_number("FLECTAR_STALE_SECONDS", flectar_mirror.STALE_AFTER))
+    # One gate for every call the mirror makes to the mail client: one at a time, interactive requests first.
+    gate = flectar_mirror.HostGate(busy=flectar_jmap.host_busy, first_pause=_number("FLECTAR_BACKOFF_SECONDS", 2.0, float))
     refresher = flectar_mirror.Refresher(
         mirror,
         fetch_folders=lambda: host.folders_data(client),
         fetch_page=lambda path, offset: host.list_messages(client, path, offset, flectar_mirror.PAGE),
         classify=flectar_jmap.mirror_folders, state_of=flectar_jmap.mailboxes_state_of,
         exclude=lambda: set(flectar_jmap.REAL.values()), on_change=flectar_jmap.push_notify,
-        listeners=lambda: flectar_jmap.PUSH["listeners"])
+        listeners=lambda: flectar_jmap.PUSH["listeners"], gate=gate)
     flectar_jmap.set_mirror(mirror)
+    flectar_caldav.set_mirror(mirror)
     refresher.start()
-    app[MIRROR] = (mirror, refresher)
+    helpers = []
+    if host.setting("FLECTAR_BACKFILL", "1") != "0":
+        backfill = flectar_mirror.BodyBackfill(mirror, flectar_jmap.fetch_detail_background, gate=gate,
+                                               delay=_number("FLECTAR_BACKFILL_DELAY", 1.0, float))
+        backfill.start()
+        helpers.append(backfill)
+    profile = host.setting("FLECTAR_PROFILE_DIR")
+    if profile and os.path.isdir(profile):
+        import flectar_files
+        ingest = flectar_files.FileIngest(mirror, profile, watch=host.setting("FLECTAR_FILE_WATCH", "1") != "0")
+        ingest.start()
+        helpers.append(_Threaded(ingest))
+    elif profile:
+        flectar_jmap.log("FLECTAR_PROFILE_DIR is not a directory; the mail client's API is used for message content")
+    calendar = flectar_mirror.CalendarSync(
+        mirror, lambda: flectar_caldav.live_calendars(True), flectar_caldav.live_events_between,
+        listeners=lambda: flectar_jmap.PUSH["listeners"],
+        past_days=_number("FLECTAR_CALENDAR_PAST_DAYS", flectar_mirror.CALENDAR_PAST_DAYS),
+        future_days=_number("FLECTAR_CALENDAR_FUTURE_DAYS", flectar_mirror.CALENDAR_FUTURE_DAYS))
+    calendar.start()
+    helpers.append(calendar)
+    app[MIRROR] = (mirror, refresher, helpers)
 
 
 async def stop_mirror(app):
     if MIRROR not in app:
         return
-    mirror, refresher = app[MIRROR]
+    mirror, refresher, helpers = app[MIRROR]
+    for helper in helpers:
+        await helper.stop()
     await refresher.stop()
     if flectar_jmap.MIRROR is mirror:
         flectar_jmap.set_mirror(None)
+        flectar_caldav.set_mirror(None)
     mirror.close()
 
 

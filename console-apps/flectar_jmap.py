@@ -94,16 +94,34 @@ def split_email_id(eid):
     return folder, msgid
 
 
+BACKGROUND = threading.local()      # set in the mirror's own threads: their calls to the host do not count as interactive
+ACTIVE = [0]                        # calls to the host in flight from requests (not from the mirror's own threads)
+ACTIVE_LOCK = threading.Lock()
+
+
+def host_busy():
+    """True while a request of a client is using the host's mail client: the mirror's own calls wait."""
+    return ACTIVE[0] > 0 or INTERACTIVE[0] > 0
+
+
 def backend(method, path, body=None, timeout=120):
     req = urllib.request.Request(BACKEND + path, method=method,
                                  data=None if body is None else json.dumps(body).encode(),
                                  headers={**HEADERS, "Content-Type": "application/json", "X-Requested-With": MAIL_CSRF})
+    counted = not getattr(BACKGROUND, "on", False)
+    if counted:
+        with ACTIVE_LOCK:
+            ACTIVE[0] += 1
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = resp.read()
             return resp.headers, data
     except urllib.error.HTTPError as exc:
         raise Backend(exc.code, exc.read().decode(errors="replace")[:300])
+    finally:
+        if counted:
+            with ACTIVE_LOCK:
+                ACTIVE[0] -= 1
 
 
 class Backend(Exception):
@@ -323,13 +341,38 @@ def list_object(eid, item):
 HEAD_STRIP = re.compile(r'^<meta charset="utf-8">.*?</style>', re.S)
 
 
+def fetch_detail(folder, msgid):
+    """One message as the mail client route answers it (a call to the host's mail client)."""
+    q = "/api/mail/message?folder=%s&id=%s&remote=1" % (urllib.parse.quote(folder, safe=""), urllib.parse.quote(msgid, safe=""))
+    return jget(q)
+
+
+def fetch_detail_background(folder, msgid):
+    """fetch_detail() for the mirror's own backfill thread."""
+    BACKGROUND.on = True
+    try:
+        return fetch_detail(folder, msgid)
+    finally:
+        BACKGROUND.on = False
+
+
 def detail(eid):
+    """A message with its body: remembered in this process, else from the mirror's copy, and only
+    then from the mail client (whose answer the mirror keeps for the next time)."""
     with LOCK:
         if eid in DETAILS:
             return DETAILS[eid]
     folder, msgid = split_email_id(eid)
-    q = "/api/mail/message?folder=%s&id=%s&remote=1" % (urllib.parse.quote(folder, safe=""), urllib.parse.quote(msgid, safe=""))
-    d = jget(q)
+    d = MIRROR.body(folder, msgid) if MIRROR is not None else None
+    if d is not None and d.get("hasHtml") and not d.get("document"):
+        d = None    # parsed from the mail client's file: it has the text, the host builds the safe HTML once
+    if d is None:
+        d = fetch_detail(folder, msgid)
+        if MIRROR is not None:
+            try:
+                MIRROR.put_body(folder, msgid, d)
+            except Exception as exc:
+                log("keep body", eid[:20], repr(exc)[:100])
     with LOCK:
         DETAILS[eid] = d
     return d
@@ -523,9 +566,8 @@ def fill_previews(items):
             for m in todo:
                 eid = email_id(m["folderPath"], m["id"])
                 try:
-                    q = "/api/mail/message?folder=%s&id=%s&remote=1" % (
-                        urllib.parse.quote(m["folderPath"], safe=""), urllib.parse.quote(m["id"], safe=""))
-                    PREVIEWS[eid] = clean_preview(jget(q).get("text"))
+                    stored = MIRROR.body(m["folderPath"], m["id"]) if MIRROR is not None else None
+                    PREVIEWS[eid] = clean_preview((stored or fetch_detail(m["folderPath"], m["id"])).get("text"))
                 except Exception as exc:
                     PREVIEWS[eid] = ""
                     log("preview", eid[:12], repr(exc)[:80])
@@ -562,13 +604,35 @@ FOLDER_LISTS = {}   # folder path -> dict(sig, after, at, items): its list as la
 DIRTY = {}          # folder path -> time until which its list is read again every time
 
 
-def mark_dirty(*paths):
+def mark_dirty(*paths, wait=False):
     # The console's list trails the mail server after a move or a delete.
     with LOCK:
         for path in paths:
             DIRTY[path] = time.time() + 90
     if MIRROR is not None:
         MIRROR.mark_dirty(*paths)
+        if wait:
+            MIRROR.wait_clean()     # the folders are read again before the request answers
+
+
+def write_through(folder, msgid, changes=None, remove=False):
+    """The mail server took a write: the mirror takes it too, in the same request (a failed write never gets
+    here, so the mirror is untouched by it). What this cannot know (the id the server gave a moved message,
+    the copy a delete puts in Trash) the dirty-folder read that follows settles."""
+    m = MIRROR
+    if m is None:
+        return
+    try:
+        if remove:
+            m.write_remove(folder, msgid)
+        else:
+            if "read" in changes or "flagged" in changes:
+                m.write_flags(folder, msgid, changes.get("read"), changes.get("flagged"))
+            if changes.get("moveTo"):
+                m.write_move(folder, msgid, changes["moveTo"])
+        push_notify()
+    except Exception as exc:
+        log("write-through", repr(exc)[:120])
 
 
 def list_folder(path, after, unread=False, flagged=False):
@@ -840,12 +904,38 @@ def search_messages(q, text, mb, unread, pos, limit):
     to ask, the mirror answers from subject, sender, recipients and preview."""
     m = MIRROR
     if m is not None and read_only():
-        items, total = m.search(text, mailbox_path(mb) if mb else None, unread, pos, limit)
+        items, total = m.search_text(text, mailbox_path(mb) if mb else None, unread, pos, limit)
         return {"messages": items, "totalMatches": total}
     return jget(q)
 
 
 def m_email_query(a):
+    out = _email_query(a)
+    m = MIRROR
+    if m is not None and isinstance(out, dict):
+        # How fresh what the list is made of is: the folder's last read from the mail server, and whether that
+        # is older than the stale threshold.
+        merged = {}
+        for cond in filter_conditions(a.get("filter") or {}):
+            merged.update(cond)
+        mb = merged.get("inMailbox")
+        try:
+            if mb and not is_container(mb):
+                synced, stale, err = m.folder_sync(mailbox_path(mb))
+            else:
+                synced, stale = m.overall_sync()
+                err = None
+            out["mirrorSyncedAt"] = synced
+            if stale:
+                out["mirrorStale"] = True
+            if err:
+                out["mirrorError"] = err
+        except Exception as exc:
+            log("freshness", repr(exc)[:100])
+    return out
+
+
+def _email_query(a):
     flt = a.get("filter") or {}
     for cond in filter_conditions(flt):
         header = cond.get("header")
@@ -1003,6 +1093,7 @@ def m_email_set(a):
                         changes["moveTo"] = target
             if changes:
                 update_flags(folder, msgid, **changes)
+                write_through(folder, msgid, changes)
                 mark_dirty(folder, *([changes["moveTo"]] if "moveTo" in changes else []))
                 with LOCK:
                     DETAILS.pop(eid, None)
@@ -1023,6 +1114,7 @@ def m_email_set(a):
         try:
             folder, msgid = split_email_id(eid)
             backend("POST", "/api/mail/messages/delete", {"folder": folder, "ids": [msgid]})
+            write_through(folder, msgid, remove=True)
             mark_dirty(folder, *[f["path"] for f in folders()["folders"] if f["type"] == "trash"])
             destroyed.append(eid)
         except Exception as exc:
@@ -1266,7 +1358,7 @@ def m_submission_set(a):
             backend("POST", "/api/mail/send", fields, timeout=200)
             for k in [k for k, v in DRAFT_MIDS.items() if v == eid]:
                 drop_draft(k, force=True)    # sent: its copy in Drafts goes
-            mark_dirty(*[f["path"] for f in folders()["folders"] if f["type"] == "sent" or f["name"].lower() == "sent items"])
+            mark_dirty(*[f["path"] for f in folders()["folders"] if f["type"] == "sent" or f["name"].lower() == "sent items"], wait=True)
             created[cid] = {"id": "s" + eid, "undoStatus": "final", "sendAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
         except Exception as exc:
             log("submission", exc)
@@ -1519,9 +1611,24 @@ def download(path):
     if blob.startswith("a"):
         eid, part = blob[1:].rsplit(".", 1)
         folder, msgid = split_email_id(eid)
+        stored = MIRROR.attachment(folder, msgid, int(part)) if MIRROR is not None and part.isdigit() else None
+        if stored is not None:
+            return 200, stored[1], stored[0]
+        raw = MIRROR.read_file(folder, msgid) if MIRROR is not None and part.isdigit() else None
+        if raw is not None:
+            import flectar_files
+            got = flectar_files.attachment_bytes(raw, int(part))
+            if got is not None:
+                return 200, got[2], "application/octet-stream"     # as the host answers a download
         h, data = backend("GET", "/api/mail/attachment?folder=%s&id=%s&part=%s&download=1" % (
             urllib.parse.quote(folder, safe=""), urllib.parse.quote(msgid, safe=""), part))
-        return 200, data, h.get("Content-Type", "application/octet-stream")
+        ctype = h.get("Content-Type", "application/octet-stream")
+        if MIRROR is not None and part.isdigit():
+            try:
+                MIRROR.put_attachment(folder, msgid, int(part), ctype, data)
+            except Exception as exc:
+                log("keep attachment", eid[:20], repr(exc)[:100])
+        return 200, data, ctype
     if blob in BLOBS:
         return 200, BLOBS[blob], "message/rfc822"
     if blob in IMPORTS:
@@ -1532,6 +1639,8 @@ def download(path):
 def add_listener():
     with PUSH_COND:
         PUSH["listeners"] += 1
+    if MIRROR is not None and MIRROR.waker:
+        MIRROR.waker()      # a client is here: leave the slow idle rhythm now
 
 
 def remove_listener():

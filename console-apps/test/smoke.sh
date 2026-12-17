@@ -29,10 +29,10 @@ docker export "$cid" | tar -t > "$work/files.txt"
 docker rm -f "$cid" >/dev/null; cid=""
 outside="$(grep -v '^opt/malrunar/console-apps\(/\|$\)' "$work/files.txt" | grep -v '^opt/$\|^opt/malrunar/$\|^\.dockerenv$\|^dev/\|^etc/hostname$\|^etc/hosts$\|^etc/mtab$\|^etc/resolv.conf$\|^proc/\|^sys/\|^dev$\|^etc/$\|^proc$\|^sys$' || true)"
 [ -z "$outside" ] || fail "files outside /opt/malrunar/console-apps: $outside"
-for f in LICENSE README.md manifest.json flectar.py flectar_jmap.py flectar_caldav.py flectar_mirror.py rteams.py bundle_serve.py console_apps_host.py; do
+for f in LICENSE README.md manifest.json flectar.py flectar_jmap.py flectar_caldav.py flectar_mirror.py rteams.py bundle_serve.py console_apps_host.py cache_mcp.py flectar_files.py; do
     grep -qx "opt/malrunar/console-apps/$f" "$work/files.txt" || fail "opt/malrunar/console-apps/$f is missing"
 done
-extra="$(grep -v '/$' "$work/files.txt" | grep '^opt/malrunar/console-apps/' | sed 's|^opt/malrunar/console-apps/||' | sort | grep -vxE 'LICENSE|README.md|manifest.json|flectar.py|flectar_jmap.py|flectar_caldav.py|flectar_mirror.py|rteams.py|bundle_serve.py|console_apps_host.py' || true)"
+extra="$(grep -v '/$' "$work/files.txt" | grep '^opt/malrunar/console-apps/' | sed 's|^opt/malrunar/console-apps/||' | sort | grep -vxE 'LICENSE|README.md|manifest.json|flectar.py|flectar_jmap.py|flectar_caldav.py|flectar_mirror.py|rteams.py|bundle_serve.py|console_apps_host.py|cache_mcp.py|flectar_files.py' || true)"
 [ -z "$extra" ] || fail "unexpected files in the component: $extra"
 if grep -q 'supervisor' "$work/files.txt"; then fail 'the component ships a supervisord fragment; it starts nothing'; fi
 test -z "$(docker image inspect --format '{{range .Config.Entrypoint}}{{.}}{{end}}' "$image")" \

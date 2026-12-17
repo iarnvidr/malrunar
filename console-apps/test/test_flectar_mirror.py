@@ -92,7 +92,8 @@ def make_refresher(mirror, client, exclude=lambda: ()):
     return flectar_mirror.Refresher(
         mirror, fetch_folders=lambda: host.folders_data(client),
         fetch_page=lambda path, offset: host.list_messages(client, path, offset, flectar_mirror.PAGE),
-        classify=jmap.mirror_folders, state_of=jmap.mailboxes_state_of, exclude=exclude, on_change=jmap.push_notify)
+        classify=jmap.mirror_folders, state_of=jmap.mailboxes_state_of, exclude=exclude, on_change=jmap.push_notify,
+        gate=flectar_mirror.HostGate(first_pause=0.01))
 
 
 def jmap_call(name, args):
@@ -590,7 +591,7 @@ class AppTests(JmapStateMixin, unittest.IsolatedAsyncioTestCase):
                 server = TestClient(TestServer(app))
                 await server.start_server()
                 try:
-                    mirror, refresher = app[flectar.MIRROR]
+                    mirror, refresher, _helpers = app[flectar.MIRROR]
                     self.assertTrue(await asyncio.to_thread(mirror.wait_ready, 10))     # before any /jmap request
                     self.assertIs(jmap.MIRROR, mirror)
                     self.assertEqual(client.listed().count(INBOX), 1)

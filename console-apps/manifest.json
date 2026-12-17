@@ -5,22 +5,22 @@
   "files": [
     {
       "name": "flectar.py",
-      "sha256": "59f344b9308d72fd354b111bd142df81711124fd2f088d11ac88706d3efb65bf",
+      "sha256": "3bc128b13860cf1ca7870c4de205d1c545aeb4b61206f66cbbc037c31669285e",
       "hostInterface": 1
     },
     {
       "name": "flectar_jmap.py",
-      "sha256": "b8aae4e0ca85a8a5131c08a5e218003ccd68eb2b0cd1c073e10b3932d3f906db",
+      "sha256": "1559deeddde3a286178469fa3ca17b91aefc4619a4d5b0cbc74bbdb3bc50a9a7",
       "hostInterface": 1
     },
     {
       "name": "flectar_caldav.py",
-      "sha256": "5c3965c873861e456463a03fef23623870f5d00bd5e3e8a720b6f1126021de83",
+      "sha256": "f7296a60ec1b404442e2aa468e8720b98d4a44792b9af653ad3f6ad6ef1c8196",
       "hostInterface": 1
     },
     {
       "name": "flectar_mirror.py",
-      "sha256": "ef4293e8613cb94d8e7d0882b8512db56b6d3809a130f3bae989b414b17b2597",
+      "sha256": "383674801cc748f39e9e992b958dd12b39fc96d4db1fdbcd3e14abb257cf469b",
       "hostInterface": 1
     },
     {
@@ -36,6 +36,16 @@
     {
       "name": "console_apps_host.py",
       "sha256": "02571ce249f51894488ff5915e554d1117261ede8c30b28b196d624390489f73",
+      "hostInterface": 1
+    },
+    {
+      "name": "cache_mcp.py",
+      "sha256": "c3e36602601d8348cf85bc6ba456f7924b581b56edb537dd1d7dfb76370375eb",
+      "hostInterface": 1
+    },
+    {
+      "name": "flectar_files.py",
+      "sha256": "0195caaeb23b66c1eb2a13a501585533404a072d9c7780f7692167554e703c97",
       "hostInterface": 1
     }
   ]
