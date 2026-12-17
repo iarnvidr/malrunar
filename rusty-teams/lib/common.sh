@@ -1,4 +1,5 @@
 # shellcheck shell=bash
+# shellcheck disable=SC2034  # the RT_* settings are set here and used by the scripts that source this file
 # Shared by bin/start and bin/sign-in (sourced, never executed). Every setting is an environment variable
 # named MALRUNAR_RUSTY_TEAMS_*; see ../README.md.
 
