@@ -13,6 +13,11 @@ trap cleanup EXIT
 
 python3 "$here/fake-cdp.py" 19222 &
 pids+=($!)
+for _ in $(seq 1 50); do
+    curl -fsS http://127.0.0.1:19222/json/list >/dev/null 2>&1 && break
+    sleep 0.2
+done
+curl -fsS http://127.0.0.1:19222/json/list >/dev/null || { echo 'the fake DevTools endpoint did not start' >&2; exit 1; }
 WEB_BACKEND_TOKEN="$token" "$backend" --listen 127.0.0.1:7721 --attach-cdp http://127.0.0.1:19222 --no-calls 2> "$work/backend.log" &
 pids+=($!)
 ready=0
