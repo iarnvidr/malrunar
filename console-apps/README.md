@@ -62,8 +62,8 @@ host's mail routes put in message documents (`<pre class="<stem>-text">`). The s
 
 Optional, used when present: `mail.folders_data(client)` and `mail.list_messages(client, folder, offset, limit, unread,
 flagged)` (coroutines; the host's own, used directly instead of the component's version); for the call guard the modules
-`teams_call` (`CLIENT`, an `AppKey`, and `get_state(app, owner)`, a coroutine answering a `dict` with `available` and `state`)
-and `teams_media` (`CALL_STATES`, the set of the states in which a call is going on), imported only when the guard is asked.
+`teams_call` (`CLIENT`, an `AppKey`, and `get_state(app, owner)`, a coroutine answering a `dict` with `available` and `state`),
+imported only when the guard is asked.
 
 ### What the host's `app.py` calls (and nothing else)
 
@@ -144,8 +144,8 @@ The proxy answers only the routes of an allow-list; anything else is a 404. Besi
 | `GET health` | with the backend unreachable or answering 5xx: status 200 with `{"ok":false,"protocol":1,"session":"backend down","signedIn":false,"calls":false,"mirrorSyncedAt":<...>}`; `mirrorSyncedAt` is the first of `mirrorSyncedAt`, `syncedAt`, `synced_at`, `updatedAt` in `meta.json` that is a string or number, else `null` |
 
 `GET /api/rteams/call-guard` answers `{"busy": bool, "reason": "..."}` for the backend. `busy` is true when the host's call
-state is one of `teams_media.CALL_STATES` (`prejoin`, `incoming`, `ringing`, `connecting`, `connected` when the host has no
-such set) for the owner. When the host has no call support, or its answer cannot be read, it is `{"busy": false}` with
+state, as `teams_call.get_state(app, <owner>)` answers it with `available` true, is one of `prejoin`, `incoming`, `ringing`,
+`connecting` or `connected` (`console_apps_host.BUSY_STATES`, the states in which the released host sees a call) for the owner. When the host has no call support, or its answer cannot be read, it is `{"busy": false}` with
 the reason; that is a limitation of what the released host exposes, and the backend must treat "not busy" as "not known to be
 busy". It answers only a request that arrived from a loopback address, with a loopback `Host`, and without
 `Forwarded`, `X-Forwarded-*`, `X-Real-IP`, `Via` or similar headers; everything else gets a 403.

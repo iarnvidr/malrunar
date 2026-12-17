@@ -224,7 +224,7 @@ class ManifestTests(unittest.TestCase):
 
 
 class ImportTests(unittest.TestCase):
-    HOST_MODULES = {"pwa", "mail", "users", "teams", "teams_call", "teams_media"}
+    HOST_MODULES = {"pwa", "mail", "users", "teams", "teams_call"}
     OWN = {p.stem for p in support.CODE.glob("*.py")}
     THIRD_PARTY = {"aiohttp", "yarl"}
 

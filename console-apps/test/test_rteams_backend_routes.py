@@ -341,7 +341,7 @@ class CallGuardTests(RoutesCase):
         response = await self.guard()
         self.assertEqual((response.status, await response.json()), (200, {"busy": False, "reason": "no call"}))
         self.assertEqual(response.headers["Cache-Control"], "no-store")
-        for state in sorted(host.DEFAULT_CALL_STATES):
+        for state in sorted(host.BUSY_STATES):
             self.call_client.current = {"available": True, "state": state}
             body = await (await self.guard()).json()
             self.assertTrue(body["busy"], state)

@@ -220,11 +220,12 @@ async def list_messages(client, folder, offset=0, limit=50, unread=False, flagge
 
 # --- calls ---------------------------------------------------------------------
 
-DEFAULT_CALL_STATES = frozenset({"prejoin", "incoming", "ringing", "connecting", "connected"})
+BUSY_STATES = frozenset({"prejoin", "incoming", "ringing", "connecting", "connected"})
 
 
 async def call_state(app):
-    """(busy, reason) from the host's Teams call state; (False, reason) says why it
+    """(busy, reason) from the host's Teams call state (busy in the states of BUSY_STATES, the ones in which a call is
+    going on in the released host); (False, reason) says why it
     could not be told (the host has no call support, or does not answer)."""
     import users
     try:
@@ -241,11 +242,7 @@ async def call_state(app):
         return False, "the call state could not be read: %s" % type(exc).__name__
     if not isinstance(state, dict) or state.get("available") is not True:
         return False, "no call is visible"
-    states = DEFAULT_CALL_STATES
-    media = sys.modules.get("teams_media")
-    if media is not None and isinstance(getattr(media, "CALL_STATES", None), (set, frozenset)):
-        states = media.CALL_STATES
     value = state.get("state")
-    if value in states:
+    if value in BUSY_STATES:
         return True, "a call is %s" % value
     return False, "no call"

@@ -25,7 +25,7 @@
     },
     {
       "name": "rteams.py",
-      "sha256": "c6b738350699cc76517b7051db57681de8a113f5049941c0c585e8434e1d122d",
+      "sha256": "7dfd64eaa9d484af8085a5c5d4a00f15b5233319b35fe6182b80a151b13150c7",
       "hostInterface": 1
     },
     {
@@ -35,7 +35,7 @@
     },
     {
       "name": "console_apps_host.py",
-      "sha256": "1ff1c95cefb8dd0482f0e449620bb190ab210f19be0ce54ea3da461b716a7114",
+      "sha256": "02571ce249f51894488ff5915e554d1117261ede8c30b28b196d624390489f73",
       "hostInterface": 1
     }
   ]

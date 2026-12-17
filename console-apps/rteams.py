@@ -77,7 +77,7 @@ BUNDLE_FILES = {
     "NotoColorEmoji.ttf": "font/ttf",
 }
 GUARDED = ("/rteams", "/api/rteams/")
-CALL_GUARD_PATH = "/api/rteams/call-guard"
+GUARD_PATH = "/api/rteams/call-guard"
 BRIDGE_PREFIX = "/rteams/bridge/"
 SAFE_METHODS = ("GET", "HEAD", "OPTIONS")
 # Popped, not read: nothing this process starts may inherit it.
@@ -155,7 +155,7 @@ def _json_error(message, status):
 @web.middleware
 async def rteams_guard(request, handler):
     path = request.path
-    if not any(path.startswith(prefix) for prefix in GUARDED) or path == CALL_GUARD_PATH:
+    if not any(path.startswith(prefix) for prefix in GUARDED) or path == GUARD_PATH:
         return await handler(request)
     if users.request_user(request) != users.DEFAULT_USER:
         return _forbidden("Rusty Teams belongs to another user")
@@ -586,7 +586,7 @@ def register(app, state_dir):
     app.middlewares.append(rteams_guard)
     app.router.add_get("/api/rteams/settings", get_settings)
     app.router.add_put("/api/rteams/settings", put_settings)
-    app.router.add_get(CALL_GUARD_PATH, call_guard)
+    app.router.add_get(GUARD_PATH, call_guard)
     app.router.add_get("/rteams", rteams_redirect)
     app.router.add_get("/rteams/", bundle_file)
     app.router.add_route("*", "/rteams/bridge/{tail:.*}", bridge)
