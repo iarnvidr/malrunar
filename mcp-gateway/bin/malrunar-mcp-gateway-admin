@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# The key administration CLI of the mcp-gateway component (see ../admin.py): create, list, revoke and rotate API keys, deny OAuth
+# subjects. It always runs as the user the gateway runs as, because the gateway refuses a key file owned by anyone else; started as
+# root it switches to MALRUNAR_MCP_GATEWAY_USER. Settings come from the same MALRUNAR_MCP_GATEWAY_* variables as the gateway's.
+set -euo pipefail
+self="$(readlink -f "${BASH_SOURCE[0]}")"
+root="$(cd "$(dirname "$self")/.." && pwd)"
+python="${MALRUNAR_MCP_GATEWAY_PYTHON:-python3}"
+if [ "$(id -u)" -eq 0 ]; then
+    user="${MALRUNAR_MCP_GATEWAY_USER:-}"
+    if [ -z "$user" ]; then
+        echo 'malrunar-mcp-gateway-admin: configuration error: MALRUNAR_MCP_GATEWAY_USER is required when run as root' >&2
+        exit 78
+    fi
+    entry="$(getent passwd "$user")" || { echo "malrunar-mcp-gateway-admin: configuration error: there is no user named $user" >&2; exit 78; }
+    exec setpriv --reuid="$(printf '%s' "$entry" | cut -d: -f3)" --regid="$(printf '%s' "$entry" | cut -d: -f4)" --init-groups \
+        env HOME="$(printf '%s' "$entry" | cut -d: -f6)" "$self" "$@"
+fi
+exec "$python" "$root/admin.py" "$@"

@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# The supervisord program of the mcp-gateway component: the gateway, as the user named by MALRUNAR_MCP_GATEWAY_USER.
+# Every setting is a MALRUNAR_MCP_GATEWAY_* variable (see ../README.md). It starts as root only long enough to create the two private
+# directories and drop to that user, because the stdio children the gateway starts must not run as root.
+# A missing dependency or setting ends it with status 78 and a message that names it.
+set -euo pipefail
+
+prefix=MALRUNAR_MCP_GATEWAY_
+die() { echo "malrunar-mcp-gateway: configuration error: $*" >&2; exit 78; }
+
+if [ "${MALRUNAR_MCP_GATEWAY_ENABLED:-1}" = 0 ]; then
+    echo 'malrunar-mcp-gateway: MALRUNAR_MCP_GATEWAY_ENABLED=0: not starting' >&2
+    exit 0
+fi
+self="$(readlink -f "${BASH_SOURCE[0]}")"
+root="$(cd "$(dirname "$self")/.." && pwd)"
+
+for name in STATE_DIR SECRETS_DIR CATALOG; do
+    var="${prefix}${name}"
+    [ -n "${!var:-}" ] || die "$var is required but not set"
+done
+python="${MALRUNAR_MCP_GATEWAY_PYTHON:-python3}"
+command -v "$python" >/dev/null 2>&1 || die "no Python interpreter ($python): install python3 or set ${prefix}PYTHON"
+"$python" -I -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' || die "$python is older than Python 3.11"
+"$python" -I -c 'import aiohttp' 2>/dev/null || die "the Python module aiohttp is not installed for $python"
+[ -r "$MALRUNAR_MCP_GATEWAY_CATALOG" ] || die "${prefix}CATALOG: $MALRUNAR_MCP_GATEWAY_CATALOG is not a readable file"
+
+if [ "$(id -u)" -eq 0 ]; then
+    user="${MALRUNAR_MCP_GATEWAY_USER:-}"
+    [ -n "$user" ] || die "${prefix}USER is required when the gateway is started as root (the stdio children must not run as root)"
+    entry="$(getent passwd "$user")" || die "${prefix}USER: there is no user named $user"
+    uid="$(printf '%s' "$entry" | cut -d: -f3)"
+    gid="$(printf '%s' "$entry" | cut -d: -f4)"
+    home="$(printf '%s' "$entry" | cut -d: -f6)"
+    [ "$uid" -ne 0 ] || die "${prefix}USER must not be root"
+    for dir in "$MALRUNAR_MCP_GATEWAY_SECRETS_DIR" "$MALRUNAR_MCP_GATEWAY_STATE_DIR"; do
+        install -d -o "$uid" -g "$gid" -m 0700 "$dir"
+        chown "$uid:$gid" "$dir"
+        chmod 0700 "$dir"
+    done
+    cd /
+    exec setpriv --reuid="$uid" --regid="$gid" --init-groups env HOME="$home" "$self" "$@"
+fi
+cd /
+exec "$python" -I "$root/gateway.py"

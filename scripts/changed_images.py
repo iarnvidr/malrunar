@@ -41,6 +41,7 @@ BUILD_GROUPS = (
     ("tail-browser-mcp",),
     ("office-convert",),
     ("console-apps",),
+    ("mcp-gateway",),
     ("node",),
     ("devops-service",),
     ("paseo-runtime",),
