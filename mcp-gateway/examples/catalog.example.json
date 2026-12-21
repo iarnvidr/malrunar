@@ -1,0 +1,45 @@
+{
+  "notes": {
+    "argv": [
+      "/usr/local/bin/notes-mcp-server",
+      "--stdio"
+    ],
+    "description": "Notes: search, read and append to a notebook",
+    "max_sessions": 4,
+    "request_timeout": 60,
+    "tool_timeout": 300,
+    "hint": "If a tool says the notebook is locked, ask the operator to unlock it.",
+    "policy": "/etc/mcp-gateway/policy/notes.json",
+    "env": {
+      "NOTES_DIR": "/var/lib/notes"
+    },
+    "allow_path_token": false,
+    "readiness": {
+      "type": "file",
+      "path": "/var/lib/notes/.ready",
+      "message": "The notebook is not mounted."
+    }
+  },
+  "screens": {
+    "argv": [
+      "/usr/local/bin/screens-mcp-server"
+    ],
+    "description": "Screenshots of a shared screen",
+    "max_sessions": 2,
+    "policy": "/etc/mcp-gateway/policy/screens.json",
+    "readiness": {
+      "type": "http",
+      "url": "http://127.0.0.1:9100/health",
+      "timeout": 3,
+      "expect_list": {
+        "key": "screens",
+        "match": {
+          "id": "main",
+          "connected": true
+        }
+      },
+      "message": "The screen agent is not connected.",
+      "unreachable": "The screen agent is not answering."
+    }
+  }
+}

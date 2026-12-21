@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "server": "notes",
+  "description": "Every tool the notes server offers, and what each one is. A tool that is not listed is hidden and refused.",
+  "scopes": {"read": "mcp:notes", "write": "mcp:write"},
+  "tools": {
+    "search_notes": {"class": "read", "scope": "mcp:notes", "idempotent": true, "open_world": false, "widget": "records"},
+    "get_note": {"class": "read", "scope": "mcp:notes", "idempotent": true, "open_world": false},
+    "list_notebooks": {"class": "read", "scope": "mcp:notes", "idempotent": true, "open_world": false, "widget": "records", "output_items": true},
+    "append_note": {"class": "write", "scope": "mcp:write", "confirm": false, "idempotent": false, "open_world": false},
+    "delete_note": {"class": "destructive", "scope": "mcp:write", "confirm": true, "idempotent": true, "open_world": false}
+  }
+}

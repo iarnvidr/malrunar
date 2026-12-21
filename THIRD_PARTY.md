@@ -257,6 +257,14 @@ console it is mounted into provides Python and `aiohttp` (Apache-2.0; with `yarl
 unit tests run in a throwaway image of the pinned Ubuntu release with `python3` and `python3-aiohttp` from the apt
 snapshot; that image is never published.
 
+## mcp-gateway
+
+`mcp-gateway` is Apache-2.0 and contains Python modules and two shell scripts of its own only. It carries no third-party
+code: the image it is copied into provides Python and `aiohttp` (Apache-2.0; with `yarl`, Apache-2.0), and `cryptography`
+(Apache-2.0 or BSD-3-Clause) when OAuth access tokens are verified. Build-time only: the unit tests run in a throwaway
+image of the pinned Ubuntu release with `python3`, `python3-aiohttp` and `python3-cryptography` from the apt snapshot;
+that image is never published.
+
 ## apps/desktop-wrapper (not part of any image)
 
 The macOS app is Apache-2.0 (the recipe and its own code). It is built with Tauri v2 and its crates

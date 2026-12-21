@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "server": "screens",
+  "scopes": {"read": "mcp:screens", "write": "mcp:write"},
+  "tools": {
+    "capture_screen": {"class": "read", "scope": "mcp:screens", "idempotent": true, "open_world": false, "widget": "screenshot"},
+    "list_screens": {"class": "read", "scope": "mcp:screens", "idempotent": true, "open_world": false, "widget": "records", "output_items": true}
+  }
+}
