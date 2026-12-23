@@ -1,0 +1,21 @@
+{
+  "manifest_version": 2,
+  "name": "Teams call bridge",
+  "description": "Call buttons for the already signed-in Teams web client, driven over a private local socket. No Microsoft API credentials.",
+  "version": "1.0.2",
+  "browser_specific_settings": {
+    "gecko": { "id": "teams-call-bridge@malrunar.invalid", "strict_min_version": "115.0" }
+  },
+  "permissions": [
+    "nativeMessaging", "tabs",
+    "https://teams.microsoft.com/*", "https://teams.cloud.microsoft/*"
+  ],
+  "background": { "scripts": ["adapter.js", "background.js"], "persistent": true },
+  "content_scripts": [{
+    "matches": ["https://teams.microsoft.com/*", "https://teams.cloud.microsoft/*"],
+    "js": ["adapter.js", "content.js"],
+    "run_at": "document_idle",
+    "all_frames": false
+  }],
+  "content_security_policy": "script-src 'self'; object-src 'none'"
+}

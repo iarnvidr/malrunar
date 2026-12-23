@@ -19,7 +19,7 @@ import malrunar_image as mi  # noqa: E402
 
 IGNORE = shutil.ignore_patterns(".git", "__pycache__", "node_modules")
 # Images that use no root pin at all, or only the one named in the test.
-NO_ROOT_PINS = ("media-bridge", "work-browser", "session-kit", "node", "tail-browser-mcp", "thunderbird", "thunderbird-mcp", "msteams-mcp", "teams-service", "rusty-teams", "console-apps", "mcp-gateway", "call-guest-tools", "paseo-runtime", "agent-dev-base")
+NO_ROOT_PINS = ("media-bridge", "work-browser", "session-kit", "node", "tail-browser-mcp", "thunderbird", "thunderbird-mcp", "msteams-mcp", "teams-service", "rusty-teams", "console-apps", "mcp-gateway", "teams-call", "call-guest-tools", "paseo-runtime", "agent-dev-base")
 
 
 def edit_pin(root, key, value):
@@ -109,7 +109,7 @@ class PlanTest(CopyCase):
     def test_test_only_change_retests_that_image(self):
         (self.head / "node" / "test" / "x").write_text("x")
         # the components that are tested with node are retested with it (malrunar_image.TESTED_WITH)
-        self.assertEqual(self.run_plan(["node/test/x"]), ["node", "thunderbird-mcp", "msteams-mcp", "teams-service"])
+        self.assertEqual(self.run_plan(["node/test/x"]), ["node", "thunderbird-mcp", "msteams-mcp", "teams-service", "teams-call"])
 
     def test_components_follow_desktop_base(self):
         (self.head / "desktop-base" / "share" / "new").write_text("x")
@@ -141,7 +141,7 @@ class PlanTest(CopyCase):
 
     def test_plan_outputs(self):
         out = ci.plan(["node", "work-browser", "obs-runtime"])
-        self.assertEqual(json.loads(out["groups"]), ["node", "desktop-base obs-runtime obs-control"])
+        self.assertEqual(json.loads(out["groups"]), ["node teams-call", "desktop-base obs-runtime obs-control"])
         self.assertEqual((out["work_browser"], out["media_bridge"], out["obs_control_e2e"]), ("true", "false", "true"))
         none = ci.plan([])
         self.assertEqual(json.loads(none["groups"]), [])
@@ -154,7 +154,7 @@ class PlanTest(CopyCase):
         self.assertEqual({v for k, v in unit.items() if k not in ("images", "groups", "requested")}, {"false"})
         smoke = ci.plan(images, "smoke")
         self.assertEqual((smoke["media_bridge"], smoke["obs_control_e2e"]), ("true", "false"))
-        self.assertEqual(json.loads(smoke["groups"]), ["node", "desktop-base obs-runtime obs-control"])
+        self.assertEqual(json.loads(smoke["groups"]), ["node teams-call", "desktop-base obs-runtime obs-control"])
         e2e = ci.plan(images, "e2e")
         self.assertEqual((e2e["media_bridge"], e2e["obs_control_e2e"]), ("false", "true"))
         self.assertEqual(json.loads(e2e["groups"]), [])

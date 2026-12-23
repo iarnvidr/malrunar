@@ -1,0 +1,11 @@
+{
+  "policies": {
+    "ExtensionSettings": {
+      "teams-call-bridge@malrunar.invalid": {
+        "installation_mode": "force_installed",
+        "install_url": "file:///opt/malrunar/teams-call/teams-call.xpi",
+        "updates_disabled": true
+      }
+    }
+  }
+}

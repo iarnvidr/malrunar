@@ -43,7 +43,7 @@ BUILD_GROUPS = (
     ("console-apps",),
     ("mcp-gateway",),
     ("call-guest-tools",),
-    ("node",),
+    ("node", "teams-call"),
     ("devops-service",),
     ("paseo-runtime",),
     ("agent-dev-base",),

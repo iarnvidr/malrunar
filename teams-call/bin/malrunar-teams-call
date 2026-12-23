@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# The supervisord program of the teams-call component: the socket broker, as the user who owns the browser.
+# Settings are MALRUNAR_TEAMS_CALL_* (see ../README.md). A missing dependency or setting ends it with status 78.
+set -euo pipefail
+
+die() { echo "malrunar-teams-call: configuration error: $*" >&2; exit 78; }
+
+if [ "${MALRUNAR_TEAMS_CALL_ENABLED:-1}" = 0 ]; then
+    echo 'malrunar-teams-call: MALRUNAR_TEAMS_CALL_ENABLED=0: not starting' >&2
+    exit 0
+fi
+self="$(readlink -f "${BASH_SOURCE[0]}")"
+root="$(cd "$(dirname "$self")/.." && pwd)"
+socket="${MALRUNAR_TEAMS_CALL_SOCKET:-}"
+[ -z "$socket" ] || [ "${socket#/}" != "$socket" ] || die 'MALRUNAR_TEAMS_CALL_SOCKET must be an absolute path'
+python="${MALRUNAR_TEAMS_CALL_PYTHON:-python3}"
+command -v "$python" >/dev/null 2>&1 || die "no Python interpreter ($python): install python3 or set MALRUNAR_TEAMS_CALL_PYTHON"
+"$python" -I -c 'import aiohttp' 2>/dev/null || die "the Python module aiohttp is not installed for $python"
+
+if [ "$(id -u)" -eq 0 ] && [ "${MALRUNAR_TEAMS_CALL_ALLOW_ROOT:-0}" != 1 ]; then
+    user="${MALRUNAR_TEAMS_CALL_USER:-${MALRUNAR_WORK_BROWSER_USER:-}}"
+    [ -n "$user" ] || die 'MALRUNAR_TEAMS_CALL_USER (or MALRUNAR_WORK_BROWSER_USER) is required when started as root: the user who runs the browser'
+    entry="$(getent passwd "$user")" || die "MALRUNAR_TEAMS_CALL_USER: there is no user named $user"
+    uid="$(printf '%s' "$entry" | cut -d: -f3)"
+    gid="$(printf '%s' "$entry" | cut -d: -f4)"
+    home="$(printf '%s' "$entry" | cut -d: -f6)"
+    [ "$uid" -ne 0 ] || die 'MALRUNAR_TEAMS_CALL_USER must not be root'
+    # Only directories that do not exist yet are created; an existing one is never re-owned (the server checks it).
+    for dir in ${socket:+"$(dirname "$socket")"} ${MALRUNAR_TEAMS_CALL_VIDEO_DIR:+"$MALRUNAR_TEAMS_CALL_VIDEO_DIR"}; do
+        [ -e "$dir" ] || install -d -o "$uid" -g "$gid" -m 0700 "$dir"
+    done
+    cd /
+    exec setpriv --reuid="$uid" --regid="$gid" --init-groups env HOME="$home" "$self" "$@"
+fi
+cd /
+exec "$python" -I "$root/server.py"

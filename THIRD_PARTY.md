@@ -265,6 +265,13 @@ code: the image it is copied into provides Python and `aiohttp` (Apache-2.0; wit
 image of the pinned Ubuntu release with `python3`, `python3-aiohttp` and `python3-cryptography` from the apt snapshot;
 that image is never published.
 
+## teams-call
+
+`teams-call` is Apache-2.0: Python, shell and JavaScript of its own, and the add-on zipped from that JavaScript. It carries no
+third-party code; the image it is copied into provides Python, `aiohttp` (Apache-2.0) and Firefox (MPL-2.0). Build-time only:
+a pinned `python` image zips the add-on, and the tests use the `node` component and jsdom (MIT) from npm in a throwaway image
+that is never published.
+
 ## call-guest-tools
 
 `call-guest-tools` is Apache-2.0 and contains Python, shell, JavaScript, HTML and unit files of its own only. It carries no third-party
