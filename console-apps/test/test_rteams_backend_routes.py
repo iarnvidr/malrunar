@@ -218,6 +218,10 @@ class BackendDownTests(RoutesCase):
         self.write_snapshot(meta={"bytes": len(BODY), "etag": '"from-meta"'})
         self.assertEqual((await self.get("snapshot")).headers["ETag"], '"from-meta"')
 
+    async def test_a_bare_etag_in_meta_json_is_sent_in_quotes_as_the_backend_sends_it(self):
+        self.write_snapshot(meta={"bytes": len(BODY), "etag": "v3-0123abcd"})
+        self.assertEqual((await self.get("snapshot")).headers["ETag"], '"v3-0123abcd"')
+
     async def test_a_snapshot_that_is_not_the_size_meta_says_is_not_served(self):
         self.write_snapshot(meta={"bytes": len(BODY) + 1})
         response = await self.get("snapshot")

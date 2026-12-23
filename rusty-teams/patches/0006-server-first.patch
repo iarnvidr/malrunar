@@ -1,0 +1,116 @@
+diff --git a/crates/web-app/index.html b/crates/web-app/index.html
+index 762131f..a06ed2c 100644
+--- a/crates/web-app/index.html
++++ b/crates/web-app/index.html
+@@ -138,7 +138,7 @@ const done = request => new Promise((resolve, reject) => {
+   request.onerror = () => reject(request.error);
+ });
+ // Besides the database images, the same store holds notes of the page's own under keys that start
+-// with `meta:` (never handed to the app). `meta:seed` says how old the saved copy is.
++// with `meta:` (never handed to the app). Only the server assigns a version to the home database.
+ const META_SEED = 'meta:seed';
+ const isMeta = key => String(key).startsWith('meta:');
+ async function loadSaved() {
+@@ -149,36 +149,34 @@ async function loadSaved() {
+   const entries = keys.map((key, i) => [key, values[i]]);
+   return { saved: entries.filter(([key]) => !isMeta(key)), seed: entries.find(([key]) => key === META_SEED)?.[1] ?? null };
+ }
+-async function putMeta(value) {
+-  const db = await idb;
+-  const tx = db.transaction('kv', 'readwrite');
+-  tx.objectStore('kv').put(value, META_SEED);
+-  await new Promise((resolve, reject) => { tx.oncomplete = resolve; tx.onerror = () => reject(tx.error); });
+-}
+-
+-// A saved copy newer than this is used as it is; an older one (or none) is replaced by the server's
+-// snapshot of the account when it has one, so the first screen does not wait for a full sync.
+-const SEED_MAX_AGE_MS = 7 * 24 * 3600 * 1000;
++// Always ask the server. A local draft or read-marker write says nothing about the server's progress.
+ const hasHomeCopy = saved => saved.some(([key]) => String(key).endsWith('cache.sqlite3'));
+ // Fetched while the wasm loads. Resolves to {skip: why} or {bytes, info}; never rejects.
+-async function fetchSnapshot({ saved, seed }) {
++async function fetchSnapshot({ saved, seed }, retry = true) {
+   const local = hasHomeCopy(saved);
+-  if (local && seed?.savedAt && Date.now() - seed.savedAt < SEED_MAX_AGE_MS) return { skip: 'the saved copy is recent', local };
+   const get = (url, ms) => fetch(url, { signal: AbortSignal.timeout(ms), cache: 'no-store' });
+   try {
+     const metaResponse = await get('./bridge/snapshot/meta', 8000);
+     if (!metaResponse.ok) return { skip: `no server snapshot (HTTP ${metaResponse.status})`, local };
+     const info = await metaResponse.json();
+-    if (local && seed?.etag && seed.etag === info.etag) return { skip: 'the saved copy is the server snapshot', local };
+-    if (local && seed?.savedAt && info.syncedAt * 1000 <= seed.savedAt) return { skip: 'the saved copy is newer than the snapshot', local };
++    if (!info?.etag || !Number.isFinite(info.syncedAt) || info.syncedAt <= 0) return { skip: 'invalid snapshot metadata', local };
++    // Older clients saved the marker before the database. Reconcile those copies once.
++    if (local && seed?.committed && seed.etag === info.etag) return { skip: 'same server snapshot', local };
++    if (local && seed?.syncedAt > info.syncedAt) return { skip: 'older server snapshot', local };
+     const response = await get('./bridge/snapshot', 60000);
+     if (!response.ok) return { skip: `snapshot not served (HTTP ${response.status})`, local };
++    const tag = response.headers.get('etag');
++    if (tag !== '"' + info.etag + '"') {
++      // Publication can race these two GETs. Never associate one version with another's bytes.
++      if (retry && tag) return fetchSnapshot({ saved, seed }, false);
++      return { skip: 'snapshot version changed', local };
++    }
+     return { bytes: new Uint8Array(await response.arrayBuffer()), info, local };
+   } catch (error) {
+     return { skip: `snapshot not fetched (${error?.name ?? error})`, local };
+   }
+ }
+-let saving = false, seededUnsaved = false;
++let saving = false, homeVersion = null;
+ async function save() {
+   if (saving || persistOff) return;
+   saving = true;
+@@ -191,11 +189,12 @@ async function save() {
+     for (const [key, bytes] of changed) store.put(bytes, key);
+     const keep = new Set(present);
+     for (const key of await done(store.getAllKeys())) if (!keep.has(key) && !isMeta(key)) store.delete(key);
+-    // The copy is as old as its last change, except the first save after it was seeded: that
+-    // one keeps the age of the snapshot.
+-    if (seededUnsaved) seededUnsaved = false;
+-    else store.put({ ...(await done(store.get(META_SEED)) ?? {}), savedAt: Date.now() }, META_SEED);
+-    await new Promise((resolve, reject) => { tx.oncomplete = resolve; tx.onerror = () => reject(tx.error); });
++    // Keep the marker and its database in the same transaction, including across windows.
++    if (changed.some(([key]) => key === home_database_name())) {
++      if (homeVersion) store.put(homeVersion, META_SEED);
++      else store.delete(META_SEED);
++    }
++    await new Promise((resolve, reject) => { tx.oncomplete = resolve; tx.onabort = tx.onerror = () => reject(tx.error); });
+   } catch (error) {
+     console.warn('Saving the local database failed', error);
+   } finally {
+@@ -237,9 +236,9 @@ function ready() {
+ 
+ window.__rtTimes = {};
+ const times = window.__rtTimes;
+-// The saved copy and (when it is missing or old) the server snapshot are fetched while the wasm
++// The saved copy and the current server version are fetched while the wasm
+ // downloads and compiles.
+-const savedPromise = loadSaved().catch(error => { console.warn('Could not read the saved database', error); return { saved: [], seed: null }; });
++const savedPromise = loadSaved().catch(error => { persistOff = true; console.warn('Could not read the saved database', error); return { saved: [], seed: null }; });
+ const snapshotPromise = savedPromise.then(fetchSnapshot);
+ 
+ // Puts the saved databases back and, when needed, replaces the home database by the server's
+@@ -258,18 +257,19 @@ async function restoreAndSeed() {
+     console.warn(`[rt] the saved database did not open within ${START_BY / 1000} s: starting without it and not saving over it`);
+     loaded = { saved: [], seed: null }; persistOff = true;
+   }
+-  try { restore_snapshot(loaded.saved); } catch (error) { console.warn('Could not restore the saved database', error); }
++  try { restore_snapshot(loaded.saved); } catch (error) { persistOff = true; console.warn('Could not restore the saved database', error); }
+   times.restored = Math.round(performance.now());
+   let plan = await within(snapshotPromise, deadline);
+   if (plan === TIMED_OUT) plan = { skip: `server snapshot not ready within ${START_BY / 1000} s` };
+   const local = loaded.saved.some(([key]) => key === home_database_name());
++  if (local) homeVersion = loaded.seed;
+   let path = local ? 'local copy' : 'empty', detail = plan.skip ?? '';
+   if (plan.bytes) {
+     try {
+       const how = seed_database(plan.bytes, plan.info.syncedAt);
+       path = 'server snapshot'; detail = `${how}, ${plan.bytes.length} bytes, taken ${new Date(plan.info.syncedAt * 1000).toISOString()}`;
+-      seededUnsaved = true;
+-      await putMeta({ savedAt: plan.info.syncedAt * 1000, etag: plan.info.etag, syncedAt: plan.info.syncedAt }).catch(() => {});
++      homeVersion = { committed: true, etag: plan.info.etag, syncedAt: plan.info.syncedAt };
++      void save();
+     } catch (error) { detail = `snapshot not used (${error})`; }
+   }
+   times.seeded = Math.round(performance.now());
