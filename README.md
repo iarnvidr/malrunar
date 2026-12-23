@@ -275,7 +275,7 @@ python3 -I scripts/bump_agent_runtimes.py --dry-run
 python3 -I scripts/bump_agent_runtimes.py        # updates checked-in pins; review and push a PR
 ```
 
-The nightly task **does not automatically deploy** private Home/RK or agent
+The nightly task **does not automatically deploy** private or agent
 containers. After a green PR and merge, `publish.yml` promotes the same
 tested images by content hash and signs the published digests. If no accepted
 PR candidate exists, dispatch `publish.yml` on `main` with

@@ -588,13 +588,13 @@ index 8ef9c0a65aa9e2f8130652c103e1f4371e74be9e..3a8b368e6733230634d524c6961c92b3
 +opt-level = "s"
 diff --git a/docs/wasm-call-seam.md b/docs/wasm-call-seam.md
 new file mode 100644
-index 0000000000000000000000000000000000000000..a2b9a7ed5e7e18ee567b98e208c0f2d0fcdf2a0e
+index 0000000000000000000000000000000000000000..1f81e55ea992d5ee1743456cd64f1e754aa7f73a
 --- /dev/null
 +++ b/docs/wasm-call-seam.md
 @@ -0,0 +1,216 @@
 +# Call seam: UI crates versus the call engine
 +
-+Generated from the code at branch `rk-wasm-call`; line references are to the first non-demo use. Counts: **52 commands**, **51 state/events (CallUpdate)**, **3 engine events**, **12 engine entry points**, **9 media-carrying items** (see section 4).
++Generated from the code at branch `wasm-call`; line references are to the first non-demo use. Counts: **52 commands**, **51 state/events (CallUpdate)**, **3 engine events**, **12 engine entry points**, **9 media-carrying items** (see section 4).
 +
 +The UI crates (`app-call-model`, `app-state`, `app-base`, `app`) talk to `calling` through one narrow channel pair plus a few direct calls:
 +
@@ -774,7 +774,7 @@ index 0000000000000000000000000000000000000000..a2b9a7ed5e7e18ee567b98e208c0f2d0
 +
 +
 +
-+## 6. What was done about it (branch `rk-wasm-call`)
++## 6. What was done about it (branch `wasm-call`)
 +
 +Layout after the split:
 +

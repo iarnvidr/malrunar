@@ -7,7 +7,7 @@
 #   guacd_apt_disable
 #
 # guacd records the exact libfreerdp/winpr package versions it was linked against, and a consumer that installs the
-# same libraries itself (the RK workstation) must carry the very same versions. Both therefore have to come from the
+# same libraries itself (for example a workstation) must carry the very same versions. Both therefore have to come from the
 # same apt source: while the dated snapshot service is unavailable, guacd and its consumers use the live archive and the
 # recorded package list plus the image digest and SBOM are the evidence; a date makes the build reproducible again.
 # Index signatures and certificates are verified in both modes.
