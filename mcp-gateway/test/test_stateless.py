@@ -58,9 +58,9 @@ class ValidateTests(unittest.TestCase):
         self.fails(message, {**HEADERS, 'Mcp-Name': '=?base64?!!!?='}, 400, -32020)
 
     def test_resources_read_mirrors_the_uri(self):
-        headers = {'MCP-Protocol-Version': st.MODERN_VERSION, 'Mcp-Method': 'resources/read', 'Mcp-Name': 'ui://rk/records'}
-        self.assertEqual(st.validate(request('resources/read', uri='ui://rk/records'), headers), st.MODERN_VERSION)
-        self.fails(request('resources/read', uri='ui://rk/screenshot'), headers, 400, -32020)
+        headers = {'MCP-Protocol-Version': st.MODERN_VERSION, 'Mcp-Method': 'resources/read', 'Mcp-Name': 'ui://app/records'}
+        self.assertEqual(st.validate(request('resources/read', uri='ui://app/records'), headers), st.MODERN_VERSION)
+        self.fails(request('resources/read', uri='ui://app/screenshot'), headers, 400, -32020)
 
 
 class ShapeTests(unittest.TestCase):

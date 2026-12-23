@@ -19,7 +19,7 @@ What it does NOT do: flags (read, starred, answered) and unread counts live in t
 content and a faster, free change signal (a file appearing or vanishing makes the folder be read now).
 
 Identity: the host names a message by Thunderbird's `messageId`, the Message-ID header without its angle
-brackets (rk-mail-fields.js `id: msgHdr.messageId`), and a folder by its URI (`folderPath`). So the key of a
+brackets (mail-fields.js `id: msgHdr.messageId`), and a folder by its URI (`folderPath`). So the key of a
 file-derived row is (folder URI, Message-ID header), the same as the host's, without any join. Two files of
 one folder with the same Message-ID are one id to the host: the newest file is kept and the rest counted
 as duplicates. A message with no Message-ID gets a synthesised one from Thunderbird that the file cannot

@@ -461,7 +461,7 @@ test('the BiDi backend lists windows by client window and opens about:blank', as
   } finally { w.close(); bidi.close(); }
 });
 
-// Two windows as seen on rk-vm: window 1 shows about:blank, window 7 is the one being worked in.
+// Two windows as seen on a test VM: window 1 shows about:blank, window 7 is the one being worked in.
 const twoWindows = (windows, tabs) => ({
   windows: windows.map(([id, focused, lastFocused]) => ({ id, focused, lastFocused, preface: '' })),
   tabs: tabs.map(([id, windowId, url, lastAccessed, active = true]) => ({ id, windowId, url, title: url === 'about:blank' ? '' : `Page at ${url}`, active, status: 'complete', index: 0, lastAccessed })),
