@@ -140,7 +140,7 @@ In `MALRUNAR_RUSTY_TEAMS_DATA_DIR` (keep it on a persistent volume, owned by the
 | `rusty-teams-<engine>/` | The managed browser's profile, with the Teams sign-in |
 | `cache.sqlite3` | The mirror's cache: chat list, teams and channels, recent messages, the calendar. Same schema as the app's own database. No tokens in it |
 | `history.sqlite3` | The history backfill: the chat service's answers for every conversation's whole history, read backwards a page at a time, plus the progress of each conversation. Separate from the cache so that copying the cache for the snapshot never reads it. It holds your messages: treat it like the profile |
-| `snapshot/` | `home.sqlite3.br` (the body of `GET /bridge/snapshot`) and `meta.json` (its description), written atomically. A web server can serve both while the backend is not running |
+| `snapshot/` | `home.sqlite3.br` (the body of `GET /bridge/snapshot`) and `meta.json` (its description), written atomically. Another server can serve both while the backend is not running, if it sends the `etag` of `meta.json` as the snapshot's `ETag`, in quotes: the page does not use a download whose `ETag` differs from the description, and a plain static file server makes up its own (`console-apps` sends the right one) |
 
 The mirror is a read-only headless sync of the account the profile is signed in to. It reads the newest
 messages of the `MIRROR_CHATS` most recent chats every few minutes and on every real-time push (it opens one
@@ -160,7 +160,7 @@ the page starts from its saved copy.
 
 The web platform has one window, so the pre-join screen, the call and its end screen are drawn in the page
 in place of the chat view; cancelling or leaving returns to it. Native builds keep their separate windows.
-Like the rest of the call part this has not been tried with a real call.
+This repository's tests do not cover calls in the page.
 
 ## What is not implemented yet, and what was not verified
 
