@@ -53,6 +53,7 @@ supervisord fragment: an MCP client starts the bridge when it needs it.
 | `/opt/malrunar/thunderbird-mcp/bin/malrunar-thunderbird-mcp` | The wrapper: checks node, maps the settings, runs the bridge. `--check` only checks |
 | `/opt/malrunar/thunderbird-mcp/mcp-bridge.cjs`, `package.json` | Upstream's bridge, unmodified |
 | `/opt/malrunar/thunderbird-mcp/thunderbird-mcp.xpi` | The add-on, id `thunderbird-mcp@tkasperczyk.dev` |
+| `/opt/malrunar/thunderbird-mcp/consumer/` | The optional [consumer patchset](#consumer-patchset-optional) |
 | `/opt/malrunar/thunderbird-mcp/share/` | `policies-extension.json.example` (installs the add-on), `mcp-client.json.example` |
 | `/opt/malrunar/thunderbird-mcp/UPSTREAM-LICENSE`, `LICENSE`, `SOURCE.txt` | The upstream MIT licence; this repository's Apache-2.0 licence for the wrapper and recipe; the exact source |
 
@@ -84,6 +85,39 @@ Upstream v0.7.4 also had two bugs that made `includeInlineImages` skip every ima
 the end of the data escape as a failure, and the base64 encoder called `btoa`, which the add-on's scope does not
 define. `build-xpi.py` fixes both (each edit is asserted) and the add-on now names any other read failure
 ("Inline image read failed: ..."). `test/xpi-behaviour.cjs` runs the patched functions against fake streams.
+
+## Consumer patchset (optional)
+
+`consumer/apply.py` changes **your** copy of the component at your image build (it needs `python3`, as
+`desktop-base` has). The published add-on and bridge are not changed by it. Every hunk and anchor must match
+exactly once, otherwise it fails and writes nothing; it appends to `MODIFIED.txt`.
+
+```dockerfile
+RUN MALRUNAR_THUNDERBIRD_MCP_TIME_ZONE=Europe/Berlin MALRUNAR_THUNDERBIRD_MCP_ADDON_REVISION=1 \
+    python3 /opt/malrunar/thunderbird-mcp/consumer/apply.py
+```
+
+What it adds:
+
+- **Message fields and tools**: `dateLocal`, `folderType`, `isDraft`, `isSent`, `fromMe`, `answered`,
+  `forwarded`, `conversationId` on messages; the tools `getThread` and `listFolderMessages`; an `envelope`
+  option on `searchMessages` and `getRecentMessages`. Nothing existing is renamed or removed.
+- **A console send token**: when Thunderbird starts with `MALRUNAR_THUNDERBIRD_MCP_CONSOLE_TOKEN` set (a
+  token of the same shape as the add-on's own), a request with it may call only `sendMail`, `replyToMessage`
+  and `forwardMessage`, and those send **directly, without the review window**. Attachments must be inline.
+  Give it only to a program that sends when a person presses Send. Unset: no such token exists.
+- **Attachment roots**: files under `~/.config/thunderbird`, the profile in use and the add-on's connection
+  directory are refused. The bridge also refuses `MALRUNAR_THUNDERBIRD_PROFILE_DIR` when it has it.
+
+| Build-time variable | Default | Meaning |
+|---|---|---|
+| `MALRUNAR_THUNDERBIRD_MCP_TIME_ZONE` | `UTC` | IANA time zone of `dateLocal` (`date` stays UTC) |
+| `MALRUNAR_THUNDERBIRD_MCP_ADDON_REVISION` | `1` | The patched add-on's version is `<upstream>.<2000000 + revision>`. A profile only replaces an installed add-on with a higher version, so raise it when your patched add-on changes |
+| `MALRUNAR_THUNDERBIRD_MCP_POLICY_FILE` | none | A Thunderbird policy file of yours, merged into `distribution/policies.json`; the add-on's `install_url` is set to the patched XPI. [`consumer/policies.example.json`](consumer/policies.example.json) is an example |
+| `MALRUNAR_THUNDERBIRD_MCP_DIR` | `/opt/malrunar/thunderbird-mcp` | The component to patch |
+| `MALRUNAR_THUNDERBIRD_APP` | `/opt/malrunar/thunderbird/app` | The Thunderbird that gets the policy file |
+
+It exits 78 when a setting or the image cannot do what was asked.
 
 ## Safety
 

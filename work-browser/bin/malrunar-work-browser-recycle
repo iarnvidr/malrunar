@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""Restart the work browser when it has grown too large and nobody is using it.
+
+A Firefox that runs for days keeps growing. This restarts the supervised browser program (the profile persists, so
+sign-ins survive) only when ALL of these hold:
+
+  * the browser's total resident memory is over the limit on two consecutive checks;
+  * your idle command says so (exit status 0): only you know what "in use" means for your pages;
+  * no connection to the viewer port is established, when one is named (a person may be looking);
+  * the last recycle was at least the cooldown ago.
+
+Any doubt, such as a failing or hanging command, means "not idle" and nothing is restarted.
+
+Settings (MALRUNAR_WORK_BROWSER_RECYCLE_...): IDLE_COMMAND (required), LIMIT_MB (3072), INTERVAL_SECONDS (60),
+COOLDOWN_SECONDS (3600), VIEWER_PORT (none), PROGRAM (work-browser), SUPERVISOR_CONF. See ../README.md.
+"""
+import json
+import os
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+PREFIX = "MALRUNAR_WORK_BROWSER_RECYCLE_"
+EX_CONFIG = 78
+
+
+def browser_memory(prefix, proc=Path("/proc")):
+    """Read process counters without reporting command lines or page content."""
+    rows = []
+    for entry in proc.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            command = (entry / "cmdline").read_bytes().split(b"\0")[0].decode(errors="replace")
+            if not command.startswith(prefix):
+                continue
+            status = dict(line.split(":", 1) for line in (entry / "status").read_text().splitlines() if ":" in line)
+            row = {"pid": int(entry.name), "process": status.get("Name", "").strip()}
+            for source, target in (("VmRSS", "rss_kib"), ("RssAnon", "anon_kib"),
+                                   ("RssShmem", "shared_kib"), ("VmSwap", "swap_kib")):
+                row[target] = int(status.get(source, "0").split()[0])
+            rows.append(row)
+        except (OSError, ValueError):
+            continue
+    return rows
+
+
+def pressure_sample(cgroup=Path("/sys/fs/cgroup")):
+    try:
+        current = int((cgroup / "memory.current").read_text())
+        limit = int((cgroup / "memory.max").read_text())
+        if current * 4 < limit * 3:
+            return None
+        swap = int((cgroup / "memory.swap.current").read_text())
+    except (OSError, ValueError):
+        return None
+    return {"current_bytes": current, "limit_bytes": limit, "swap_bytes": swap}
+
+
+def viewer_sessions(port, tcp_table="/proc/net/tcp"):
+    """Established IPv4 connections to the viewer port (a remote desktop gateway holds one per viewer)."""
+    count = 0
+    try:
+        lines = Path(tcp_table).read_text().splitlines()[1:]
+    except OSError:
+        return None
+    for line in lines:
+        fields = line.split()
+        if len(fields) > 3 and fields[3] == "01" and int(fields[1].split(":")[1], 16) == port:
+            count += 1
+    return count
+
+
+def should_recycle(samples, limit_mb, now, last_recycle, cooldown):
+    """samples: the most recent browser sizes, newest last. Two over-limit checks in a row are required."""
+    if len(samples) < 2 or min(samples[-2:]) <= limit_mb:
+        return False
+    return last_recycle is None or now - last_recycle >= cooldown
+
+
+def idle(command, viewer_port=None, run=subprocess.run, sessions=viewer_sessions):
+    """True only when the idle command succeeds and, with a viewer port, nobody is connected to it."""
+    try:
+        if run(shlex.split(command), timeout=30, stdout=subprocess.DEVNULL).returncode != 0:
+            return False
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    return viewer_port is None or sessions(viewer_port) == 0
+
+
+def settings(env):
+    command = env.get(PREFIX + "IDLE_COMMAND")
+    if not command:
+        raise ValueError(f"set {PREFIX}IDLE_COMMAND to a command that exits 0 when the browser is not in use")
+    numbers = {}
+    for name, default in (("LIMIT_MB", "3072"), ("INTERVAL_SECONDS", "60"), ("COOLDOWN_SECONDS", "3600"),
+                          ("VIEWER_PORT", "0")):
+        value = env.get(PREFIX + name) or default
+        if not value.isdigit():
+            raise ValueError(f"{PREFIX}{name} must be a whole number")
+        numbers[name] = int(value)
+    firefox = env.get("MALRUNAR_WORK_BROWSER_FIREFOX") or "/opt/malrunar/firefox/firefox"
+    return {"command": command, "limit": numbers["LIMIT_MB"], "interval": max(1, numbers["INTERVAL_SECONDS"]),
+            "cooldown": numbers["COOLDOWN_SECONDS"], "viewer_port": numbers["VIEWER_PORT"] or None,
+            "prefix": os.path.dirname(firefox) + "/", "program": env.get(PREFIX + "PROGRAM") or "work-browser",
+            "supervisor": ["supervisorctl", "-c", env.get(PREFIX + "SUPERVISOR_CONF") or "/etc/supervisor/supervisord.conf"]}
+
+
+def main():
+    try:
+        config = settings(os.environ)
+    except ValueError as error:
+        print(f"malrunar-work-browser-recycle: {error}", file=sys.stderr)
+        return EX_CONFIG
+    samples, last = [], None
+    while True:
+        time.sleep(config["interval"])
+        processes = browser_memory(config["prefix"])
+        samples = (samples + [sum(row["rss_kib"] for row in processes) // 1024])[-2:]
+        pressure = pressure_sample()
+        if pressure:
+            pressure["firefox"] = sorted(processes, key=lambda row: row["anon_kib"], reverse=True)[:6]
+            print("work browser memory pressure " + json.dumps(pressure), flush=True)
+        if (should_recycle(samples, config["limit"], time.time(), last, config["cooldown"])
+                and idle(config["command"], config["viewer_port"])):
+            print(f"work browser at {samples[-1]} MB (limit {config['limit']}); idle, restarting {config['program']}",
+                  flush=True)
+            result = subprocess.run([*config["supervisor"], "restart", config["program"]], capture_output=True, text=True)
+            print(result.stdout.strip() or result.stderr.strip(), flush=True)
+            last, samples = time.time(), []
+
+
+if __name__ == "__main__":
+    sys.exit(main())

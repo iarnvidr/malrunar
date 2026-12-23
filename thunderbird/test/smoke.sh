@@ -44,10 +44,10 @@ cid="$(docker create "$image" /unused)"
 docker export "$cid" | tar -t > "$work/files.txt"
 docker rm -f "$cid" >/dev/null; cid=""
 outside="$(grep -v '^opt/malrunar/thunderbird\(/\|$\)' "$work/files.txt" \
-    | grep -v '^opt/$\|^opt/malrunar/$\|^etc/$\|^etc/supervisor/$\|^etc/supervisor/conf.d/$\|^etc/supervisor/conf.d/malrunar-thunderbird.conf$\|^\.dockerenv$\|^dev/\|^etc/hostname$\|^etc/hosts$\|^etc/mtab$\|^etc/resolv.conf$\|^proc/\|^sys/\|^dev$\|^proc$\|^sys$' || true)"
+    | grep -v '^opt/$\|^opt/malrunar/$\|^etc/$\|^etc/supervisor/$\|^etc/supervisor/conf.d/$\|^etc/supervisor/conf.d/malrunar-thunderbird.conf$\|^etc/supervisor/conf.d/malrunar-thunderbird-watchdog.conf$\|^\.dockerenv$\|^dev/\|^etc/hostname$\|^etc/hosts$\|^etc/mtab$\|^etc/resolv.conf$\|^proc/\|^sys/\|^dev$\|^proc$\|^sys$' || true)"
 [ -z "$outside" ] || fail "files outside /opt/malrunar/thunderbird and the supervisord fragment: $outside"
 for f in app/thunderbird app/omni.ja app/application.ini unmodified.sha256 SOURCE.txt LICENSE LICENSE-MPL-2.0 README.md \
-         bin/malrunar-thunderbird lib/common.sh consumer/customize.py consumer/oauth_shared_mailbox.py consumer/addons.json \
+         bin/malrunar-thunderbird bin/malrunar-thunderbird-watchdog lib/common.sh consumer/customize.py consumer/oauth_shared_mailbox.py consumer/addons.json \
          consumer/policies/maildir-and-oauth.json consumer/policies/tbsync.json; do
     grep -qx "opt/malrunar/thunderbird/$f" "$work/files.txt" || fail "opt/malrunar/thunderbird/$f is missing"
 done
