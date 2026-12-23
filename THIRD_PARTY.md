@@ -272,6 +272,14 @@ third-party code; the image it is copied into provides Python, `aiohttp` (Apache
 a pinned `python` image zips the add-on, and the tests use the `node` component and jsdom (MIT) from npm in a throwaway image
 that is never published.
 
+## az-mcp-forwarder
+
+`az-mcp-forwarder` is Apache-2.0 for its own code. The component is one Rust binary, statically linked with musl libc (MIT,
+https://musl.libc.org/) and the Rust standard library (MIT OR Apache-2.0), with the crates of
+`az-mcp-forwarder/Cargo.lock` (among them `rmcp`, `tokio`, `reqwest`, `rustls`, `ring` and the `webpki-roots` certificate
+bundle). The image lists each crate with its licence expression in `THIRD-PARTY.txt` and keeps their licence files in
+`licenses/crates/`. It does not contain the Azure CLI. Build-time only: the pinned `rust` and `python` images.
+
 ## call-guest-tools
 
 `call-guest-tools` is Apache-2.0 and contains Python, shell, JavaScript, HTML and unit files of its own only. It carries no third-party
