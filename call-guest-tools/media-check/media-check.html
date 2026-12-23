@@ -1,0 +1,88 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Call VM media check</title>
+<style>
+body{font:18px system-ui,sans-serif;margin:1.5rem;background:#14202b;color:#eef4ff}
+h1{font-size:1.5rem;margin:0 0 .3rem}.muted{color:#b8c5d8}
+.grid{display:grid;grid-template-columns:minmax(0,640px) minmax(0,1fr);gap:1.5rem;align-items:start;margin-top:1rem}
+video{width:100%;background:#000;border-radius:8px;aspect-ratio:16/9}
+.card{background:#1c2b39;border:1px solid #33475c;border-radius:10px;padding:1rem;margin-bottom:1rem}
+.verdict{font-size:1.25rem;font-weight:700;margin:.2rem 0 .5rem}.ok{color:#5be08a}.bad{color:#ff8a8a}.warn{color:#ffcf7a}
+.meter{position:relative;height:28px;background:#0b1118;border:1px solid #3a4f66;border-radius:6px;overflow:hidden}
+.meter .fill{height:100%;width:0;background:linear-gradient(90deg,#3fb950 0,#3fb950 70%,#d29922 85%,#f85149 100%);transition:width .08s}
+.meter .peak{position:absolute;top:0;bottom:0;width:3px;background:#fff;left:0}
+.scale{display:flex;justify-content:space-between;font-size:.75rem;color:#8ea2b8;margin-top:.2rem}
+button{font:inherit;padding:.5rem .9rem;border-radius:6px;border:1px solid #6d86a3;background:#2d4560;color:#fff;cursor:pointer}
+button[aria-pressed=true]{background:#3f6fb5;border-color:#9cc3ff}
+.row{display:flex;gap:.5rem;flex-wrap:wrap;align-items:center;margin:.6rem 0}
+</style>
+<h1>Camera and microphone check</h1>
+<p class="muted">Shows what Firefox in this VM receives from the OBS virtual camera and microphone, which is what a call app here gets. Nothing leaves the VM.</p>
+<div class="row"><span>Audio as:</span><button id="raw" aria-pressed="true">Raw (exactly what OBS sends)</button><button id="processed" aria-pressed="false">Processed like a call app</button><button id="restart">Restart check</button></div>
+<p class="muted">🔊 While the call console sends a clip, its sound plays in this desktop automatically. Your live mic is never played back here.</p>
+<div class="grid">
+ <div><video autoplay muted playsinline></video><p id="video-detail" class="muted"></p></div>
+ <div>
+  <div class="card"><div>Camera</div><div id="video-verdict" class="verdict">Starting…</div></div>
+  <div class="card"><div>Microphone <span id="mic-label" class="muted"></span></div><div id="audio-verdict" class="verdict">Starting…</div>
+   <div class="meter"><div class="fill" id="fill"></div><div class="peak" id="peak"></div></div>
+   <div class="scale"><span>-60 dB</span><span>-40</span><span>-20</span><span>0 dB</span></div>
+   <p id="audio-detail" class="muted"></p>
+  </div>
+  <p id="error" class="bad"></p>
+ </div>
+</div>
+<script>
+let stream=null,context=null,timer=null,processed=false;
+localStorage.removeItem('listen');
+const $=s=>document.querySelector(s);
+function verdict(el,text,cls){el.textContent=text;el.className='verdict '+cls}
+async function start(){
+ clearInterval(timer);stream?.getTracks().forEach(t=>t.stop());await context?.close().catch(()=>{});$('#error').textContent='';
+ try{
+  const audio={echoCancellation:processed,noiseSuppression:processed,autoGainControl:processed};
+  stream=await navigator.mediaDevices.getUserMedia({video:true,audio});
+  const video=$('video');video.srcObject=stream;
+  context=new AudioContext();await context.resume();
+  const analyser=context.createAnalyser();analyser.fftSize=2048;context.createMediaStreamSource(stream).connect(analyser);
+  const samples=new Float32Array(analyser.fftSize),canvas=document.createElement('canvas');canvas.width=32;canvas.height=18;
+  const ctx=canvas.getContext('2d',{willReadFrequently:true});
+  const [vt]=stream.getVideoTracks(),[at]=stream.getAudioTracks();
+  $('#mic-label').textContent=at?`· ${at.label}`:'';
+  let frames=0,lastFrames=0,lastPixels=null,still=0,peakDb=-100,peakAt=0,silentSince=performance.now(),lastFpsAt=performance.now(),fps=0;
+  const count=()=>{frames++;video.requestVideoFrameCallback(count)};
+  if(video.requestVideoFrameCallback)video.requestVideoFrameCallback(count);
+  timer=setInterval(()=>{
+   const now=performance.now();
+   analyser.getFloatTimeDomainData(samples);
+   let max=0;for(const v of samples)max=Math.max(max,Math.abs(v));
+   const db=max>0?Math.max(-100,20*Math.log10(max)):-100;
+   if(db>=peakDb||now-peakAt>1500){peakDb=db;peakAt=now}
+   const pct=d=>`${Math.max(0,Math.min(100,(d+60)/60*100))}%`;
+   $('#fill').style.width=pct(db);$('#peak').style.left=pct(peakDb);
+   if(db>-55)silentSince=now;
+   const silentFor=(now-silentSince)/1000;
+   if(!at)verdict($('#audio-verdict'),'No microphone track','bad');
+   else if(silentFor>3)verdict($('#audio-verdict'),`Silent for ${silentFor.toFixed(0)} s`,'bad');
+   else verdict($('#audio-verdict'),`Sound arriving · ${peakDb.toFixed(0)} dB peak`,'ok');
+   const settings=at?.getSettings()||{};
+   const state=key=>typeof settings[key]==='boolean'?(settings[key]?'on':'off'):'unknown';
+   $('#audio-detail').textContent=`Browser processing: echo cancellation ${state('echoCancellation')}, noise suppression ${state('noiseSuppression')}, auto gain ${state('autoGainControl')}. ${processed?'the call console can override this while a clip is on air.':'If raw audio is silent, check the call console mic meter.'}`;
+   if(now-lastFpsAt>=1000){fps=(frames-lastFrames)*1000/(now-lastFpsAt);lastFrames=frames;lastFpsAt=now
+    if(video.videoWidth){ctx.drawImage(video,0,0,32,18);const px=ctx.getImageData(0,0,32,18).data;let sum=0,diff=0;
+     for(let i=0;i<px.length;i+=4){const y=(px[i]+px[i+1]+px[i+2])/3;sum+=y;if(lastPixels)diff+=Math.abs(y-lastPixels[i/4])}
+     const bright=sum/(px.length/4);lastPixels=Float32Array.from({length:px.length/4},(_,k)=>(px[k*4]+px[k*4+1]+px[k*4+2])/3);
+     still=diff/(px.length/4)<0.5?still+1:0;
+     $('#video-detail').textContent=`${vt?.label||''} · ${video.videoWidth}×${video.videoHeight} · ${fps.toFixed(0)} fps`;
+     if(bright<12)verdict($('#video-verdict'),'Black picture (nothing is being sent, or the camera is off)','bad');
+     else if(still>=4)verdict($('#video-verdict'),`Picture frozen for ${still} s`,'warn');
+     else verdict($('#video-verdict'),`Receiving video · ${video.videoWidth}×${video.videoHeight}`,'ok');
+    }else verdict($('#video-verdict'),'No video frames yet','warn');
+   }
+  },100);
+ }catch(e){$('#error').textContent=`${e.name}: ${e.message}`;verdict($('#video-verdict'),'Could not open devices','bad');verdict($('#audio-verdict'),'Could not open devices','bad')}
+}
+function mode(p){processed=p;$('#raw').setAttribute('aria-pressed',!p);$('#processed').setAttribute('aria-pressed',p);start()}
+$('#raw').onclick=()=>mode(false);$('#processed').onclick=()=>mode(true);$('#restart').onclick=start;
+start();
+</script>

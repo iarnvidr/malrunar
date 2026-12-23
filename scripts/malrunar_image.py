@@ -66,6 +66,7 @@ IMAGES = {
     "console-apps": None,
     "mcp-gateway": None,
     "teams-call": None,
+    "call-guest-tools": None,
     "devops-service": None,
     "paseo-runtime": None,
     "agent-dev-base": None,

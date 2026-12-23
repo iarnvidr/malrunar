@@ -1,0 +1,18 @@
+{
+  "AudioCaptureAllowed": false,
+  "AudioCaptureAllowedUrls": [
+    "https://teams.microsoft.com/",
+    "https://[*.]teams.microsoft.com/",
+    "https://teams.cloud.microsoft/",
+    "https://[*.]teams.cloud.microsoft/",
+    "https://teams.live.com/"
+  ],
+  "VideoCaptureAllowed": false,
+  "VideoCaptureAllowedUrls": [
+    "https://teams.microsoft.com/",
+    "https://[*.]teams.microsoft.com/",
+    "https://teams.cloud.microsoft/",
+    "https://[*.]teams.cloud.microsoft/",
+    "https://teams.live.com/"
+  ]
+}

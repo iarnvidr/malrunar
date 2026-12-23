@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# Device availability only: PCM byte counts do not prove signal quality.
+
+camera_device="${MALRUNAR_CALL_GUEST_TOOLS_CAMERA_DEVICE:-/dev/video10}"
+speaker_sink="${MALRUNAR_CALL_GUEST_TOOLS_SPEAKER_SINK:-xrdp-sink}"
+microphone_source="${MALRUNAR_CALL_GUEST_TOOLS_MICROPHONE_SOURCE:-obs_virtual_mic}"
+
+pactl list short sinks | grep -q "[[:space:]]${speaker_sink}[[:space:]]"
+pactl list short sources | grep -q "[[:space:]]${microphone_source}[[:space:]]"
+v4l2-ctl --device="$camera_device" --info \
+  | grep -q 'Card type[[:space:]]*:[[:space:]]*OBS Virtual Camera'
+
+video_bytes="$(timeout 5 ffmpeg -hide_banner -loglevel error \
+  -f v4l2 -video_size 640x360 -pixel_format yuv420p -i "$camera_device" \
+  -frames:v 1 -f rawvideo - 2>/dev/null | wc -c)"
+[[ "$video_bytes" == 345600 ]]
+
+mic_bytes="$(timeout 2 parec --device="$microphone_source" --raw \
+  --format=s16le --rate=48000 --channels=2 2>/dev/null | wc -c || true)"
+(( mic_bytes >= 65536 ))
+
+speaker_bytes="$({
+  timeout 3 parec --device="${speaker_sink}.monitor" --raw \
+    --format=s16le --rate=44100 --channels=2 2>/dev/null &
+  recorder_pid=$!
+  sleep 0.25
+  ffmpeg -hide_banner -loglevel error -f lavfi \
+    -i 'sine=frequency=880:sample_rate=44100:duration=1' \
+    -ac 2 -f pulse "$speaker_sink"
+  wait "$recorder_pid" || true
+} | wc -c)"
+(( speaker_bytes >= 65536 ))
+
+printf 'video_bytes=%s\nmic_bytes=%s\nspeaker_bytes=%s\n' \
+  "$video_bytes" "$mic_bytes" "$speaker_bytes"

@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# Receive synchronized MPEG-TS on UDP and feed it to a v4l2loopback camera and a PipeWire/Pulse virtual microphone.
+# Settings are MALRUNAR_CALL_GUEST_TOOLS_* variables (../README.md); a missing or invalid one ends with status 78.
+set -euo pipefail
+
+die() { echo "media-receiver: configuration error: $*" >&2; exit 78; }
+number() { [[ "$2" =~ ^[0-9]+$ ]] || die "MALRUNAR_CALL_GUEST_TOOLS_$1 must be a whole number"; }
+
+video_nr="${MALRUNAR_CALL_GUEST_TOOLS_VIDEO_NR:-10}"
+number VIDEO_NR "$video_nr"
+video_device="${MALRUNAR_CALL_GUEST_TOOLS_VIDEO_DEVICE:-/dev/video${video_nr}}"
+udp_bind="${MALRUNAR_CALL_GUEST_TOOLS_UDP_BIND:-0.0.0.0}"
+udp_port="${MALRUNAR_CALL_GUEST_TOOLS_UDP_PORT:-18096}"
+number UDP_PORT "$udp_port"
+controller_url="${MALRUNAR_CALL_GUEST_TOOLS_CONTROLLER_URL:-}"
+[[ -n "$controller_url" ]] || die "MALRUNAR_CALL_GUEST_TOOLS_CONTROLLER_URL is required but not set"
+input_timeout_us="${MALRUNAR_CALL_GUEST_TOOLS_INPUT_TIMEOUT_US:-5000000}"
+[[ "$input_timeout_us" =~ ^[1-9][0-9]*$ ]] || die "MALRUNAR_CALL_GUEST_TOOLS_INPUT_TIMEOUT_US must be a positive whole number"
+
+for _ in $(seq 1 60); do
+  pactl info >/dev/null 2>&1 && [[ -c "$video_device" ]] && break
+  sleep 1
+done
+pactl info >/dev/null
+[[ -c "$video_device" ]]
+
+for module_id in $(pactl list short modules | awk '($2 == "module-remap-source" || $2 == "module-pipe-source") && /source_name=obs_virtual_mic/ {print $1}'); do
+  pactl unload-module "$module_id" >/dev/null 2>&1 || true
+done
+for module_id in $(pactl list short modules | awk '$2 == "module-null-sink" && /sink_name=obs_virtual_sink/ {print $1}'); do
+  pactl unload-module "$module_id" >/dev/null 2>&1 || true
+done
+
+umask 077
+audio_dir="$(mktemp -d "${XDG_RUNTIME_DIR:?}/obs-microphone.XXXXXX")"
+audio_fifo="$audio_dir/audio"
+source_id=""
+
+cleanup() {
+  if [[ "${ffmpeg_pid:-}" =~ ^[0-9]+$ ]]; then
+    kill "$ffmpeg_pid" >/dev/null 2>&1 || true
+    for _ in $(seq 1 20); do
+      kill -0 "$ffmpeg_pid" 2>/dev/null || break
+      sleep 0.1
+    done
+    kill -KILL "$ffmpeg_pid" >/dev/null 2>&1 || true
+    wait "$ffmpeg_pid" 2>/dev/null || true
+  fi
+  [[ "$source_id" =~ ^[0-9]+$ ]] && pactl unload-module "$source_id" >/dev/null 2>&1 || true
+  rm -f "$audio_fifo"
+  rmdir "$audio_dir" 2>/dev/null || true
+}
+trap cleanup EXIT
+trap 'exit 0' INT TERM
+
+# Always drain audio even when no application is recording. This avoids
+# blocking the shared video/audio decoder while the microphone is idle.
+source_id="$(pactl load-module module-pipe-source file="$audio_fifo" source_name=obs_virtual_mic \
+  format=s16le rate=48000 channels=2 \
+  'source_properties="device.description=OBS-Virtual-Microphone node.always-process=true"')"
+pactl set-default-source obs_virtual_mic
+
+# UDP fifo_size counts 188-byte packets. Bound backlog instead of allowing
+# the previous 188 MB queue. Audio goes directly to the sole microphone,
+# without exposing an intermediate sink as another speaker.
+# Queue capacity is not an end-to-end latency guarantee.
+while true; do
+ffmpeg -nostdin -y -hide_banner -loglevel warning \
+  -fflags nobuffer -flags low_delay -probesize 128k -analyzeduration 200000 \
+  -i "udp://${udp_bind}:${udp_port}?fifo_size=4096&overrun_nonfatal=0&timeout=${input_timeout_us}" \
+  -map 0:v:0 -vf 'fps=24,scale=640:360,format=yuv420p' -f v4l2 "$video_device" \
+  -map 0:a:0 -ac 2 -ar 48000 -flush_packets 1 -f s16le "$audio_fifo" &
+ffmpeg_pid=$!
+
+sleep 1
+# Starting an already-active OBS output is idempotent. Do not stop it here:
+# stopping on every receiver retry creates a feedback loop when FFmpeg exits,
+# and MPEG-TS resends its headers so a fresh UDP listener can join safely.
+for _ in $(seq 1 60); do
+  curl -fsS --max-time 8 -X POST "${controller_url}/api/start-output" >/dev/null 2>&1 && break
+  kill -0 "$ffmpeg_pid" 2>/dev/null || break
+  sleep 1
+done
+wait "$ffmpeg_pid" || true
+ffmpeg_pid=""
+# Reopen the decoder after input loss or overflow to discard stale packets.
+# Keep the virtual devices loaded so applications retain their selections.
+sleep 1
+done

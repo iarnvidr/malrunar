@@ -1,0 +1,22 @@
+#!/bin/sh
+set -eu
+
+# pipewire-module-xrdp is loaded by its XDG autostart entry. Wait for that
+# module before applying the settings which make browser playback reliable.
+attempt=0
+while ! pactl list short sinks 2>/dev/null | grep -q '[[:space:]]xrdp-sink[[:space:]]'; do
+    attempt=$((attempt + 1))
+    [ "$attempt" -lt 30 ] || exit 1
+    sleep 1
+done
+
+# xrdp transmits 44.1 kHz PCM. A larger graph quantum trades a little latency
+# for enough buffering to avoid drop-outs in the browser RDP path.
+pw-metadata -n settings 0 clock.force-rate 44100 >/dev/null
+pw-metadata -n settings 0 clock.max-quantum 8192 >/dev/null
+pw-metadata -n settings 0 clock.force-quantum 4096 >/dev/null
+
+pactl set-default-sink xrdp-sink
+if pactl list short sources | grep -q '[[:space:]]obs_virtual_mic[[:space:]]'; then
+    pactl set-default-source obs_virtual_mic
+fi

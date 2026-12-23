@@ -1,0 +1,23 @@
+[Unit]
+Description=Loopback media-check page
+After=network.target
+
+[Service]
+Type=simple
+# Override these three in a drop-in. Replace @PYTHON@ with the Python interpreter when installing the unit.
+Environment=MALRUNAR_CALL_GUEST_TOOLS_MEDIA_CHECK_PORT=8082
+Environment=MALRUNAR_CALL_GUEST_TOOLS_MEDIA_CHECK_BIND=127.0.0.1
+Environment=MALRUNAR_CALL_GUEST_TOOLS_MEDIA_CHECK_DIR=/opt/malrunar/call-guest-tools/media-check
+ExecStart=@PYTHON@ -m http.server ${MALRUNAR_CALL_GUEST_TOOLS_MEDIA_CHECK_PORT} --bind ${MALRUNAR_CALL_GUEST_TOOLS_MEDIA_CHECK_BIND} --directory ${MALRUNAR_CALL_GUEST_TOOLS_MEDIA_CHECK_DIR}
+DynamicUser=yes
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+MemoryMax=64M
+
+[Install]
+WantedBy=multi-user.target
