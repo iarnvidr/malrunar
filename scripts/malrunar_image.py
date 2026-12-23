@@ -65,6 +65,7 @@ IMAGES = {
     "rusty-teams": None,
     "console-apps": None,
     "mcp-gateway": None,
+    "call-guest-tools": None,
     "devops-service": None,
     "paseo-runtime": None,
     "agent-dev-base": None,

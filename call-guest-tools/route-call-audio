@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Firefox's call output is persistent and remains captured when RDP is gone.
+if pactl info >/dev/null 2>&1; then
+  pactl set-default-sink call_out >/dev/null 2>&1 || true
+  pactl set-default-source obs_virtual_mic >/dev/null 2>&1 || true
+  sink_id="$(pactl list short sinks | awk '$2 == "xrdp-sink" {print $1; exit}')"
+  if [[ -n "$sink_id" ]]; then
+    if ! pactl list short modules | grep -q 'module-loopback.*source=call_out.monitor.*sink=xrdp-sink'; then
+      pactl load-module module-loopback source=call_out.monitor sink=xrdp-sink latency_msec=80 >/dev/null
+    fi
+  else
+    while IFS= read -r row; do
+      id="${row%%$'\t'*}"
+      [[ "$row" == *module-loopback* && "$row" == *source=call_out.monitor* && "$row" == *sink=xrdp-sink* ]] || continue
+      pactl unload-module "$id" >/dev/null 2>&1 || true
+    done < <(pactl list short modules)
+  fi
+fi

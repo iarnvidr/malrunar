@@ -1,0 +1,42 @@
+{
+  "manifest_version": 3,
+  "name": "Call guest practice loader",
+  "version": "1.0.3",
+  "description": "When the call console opens ChatGPT for interview practice, attaches the Practice kit and types the opening message (never sends it).",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "practice-loader@malrunar-call-guest-tools.invalid",
+      "strict_min_version": "128.0"
+    }
+  },
+  "host_permissions": [
+    "http://127.0.0.1:8091/*",
+    "https://chatgpt.com/*"
+  ],
+  "background": {
+    "scripts": [
+      "background.js"
+    ]
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://chatgpt.com/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://chatgpt.com/*"
+      ],
+      "js": [
+        "page.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    }
+  ]
+}

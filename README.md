@@ -37,6 +37,7 @@ All images are published to `ghcr.io/iarnvidr/<image>`, for `linux/amd64`.
 | [`rusty-teams`](rusty-teams/) | A Microsoft Teams client in the browser (experimental) | A browser port of the [Rusty Teams](https://github.com/danieldaeschle/rusty-teams) client (MIT) at a pinned commit, applied as patches: the UI as WebAssembly, and a native headless `web-backend` that holds the real Teams session (a managed Firefox profile, signed in once) and the call engine and serves them on loopback. A `FROM scratch` layer with a supervisord program; it needs `desktop-base`. Only run against fakes so far |
 | [`console-apps`](console-apps/) | Generic console code: the Flectar Mail and Rusty Teams bridges | Python modules (and a manifest of their hashes) for a host aiohttp console to mount next to its own code: the JMAP/CalDAV bridge and mailbox mirror for Flectar Mail, the allow-listed proxy to the `rusty-teams` backend with offline answers, and a call guard. A `FROM scratch` layer with no host code in it; the host interface it relies on is documented in its README |
 | [`mcp-gateway`](mcp-gateway/) | Serving stdio MCP servers over HTTP to remote AI clients | A gateway that runs the stdio MCP servers of an operator-supplied catalog as Streamable-HTTP endpoints behind per-key API keys or OIDC access tokens, with a per-tool policy (read, write, destructive), rate limits, an audit log, an optional OAuth registration facade for hosted connectors, key administration and an nginx route generator. Python (standard library, `aiohttp`, `cryptography` for OAuth) and a supervisord program in `/opt/malrunar/mcp-gateway`; every name, prefix and user is a `MALRUNAR_MCP_GATEWAY_*` setting. A `FROM scratch` layer with no MCP servers and no policy in it |
+| [`call-guest-tools`](call-guest-tools/) | What runs inside a call guest | A capture and desktop-helper API, audio routing, two Firefox add-ons, a media-check page and a guest media endpoint; every name, address and user is a `MALRUNAR_CALL_GUEST_TOOLS_*` setting. A `FROM scratch` layer |
 
 | [`paseo-runtime`](paseo-runtime/) | Generic upstream Paseo base for your own runtime overlay | Stable upstream Paseo at a pinned digest, version-pinned Codex/Claude Code, in-process Git maintenance; no site policy, plugins or credentials |
 | [`agent-dev-base`](agent-dev-base/) | Reusable non-root agent development base | Pinned code-server, Node 24, checksum-verified Dagger v1 CLI and version-pinned Codex/Claude Code; no broker, private skills, user policy or engine socket |
@@ -195,6 +196,7 @@ examples of how the parts combine (no product is implied; take the rows you need
 | [`rusty-teams`](rusty-teams/) | component (`COPY --from`, with a supervisord program) | `desktop-base` (Firefox, a display for the one-time sign-in); a web server in front | for the sign-in | optional |
 | [`console-apps`](console-apps/) | component (files taken from the image and mounted into a host console) | a host console that provides the interface in its README; `aiohttp` | no | optional |
 | [`mcp-gateway`](mcp-gateway/) | component (`COPY --from`, with a supervisord program) | `python3` 3.11+ with `aiohttp` (and `cryptography` for OAuth); the stdio MCP servers it serves, from you | no | optional |
+| [`call-guest-tools`](call-guest-tools/) | component (`COPY --from`, with a supervisord program) | `python3`, `ffmpeg`, PipeWire/Pulse tools; see its README | for recording and the add-ons | optional |
 
 ```dockerfile
 # a calls desktop: it receives the stream OBS (in its own container) sends, for a call app to use
@@ -316,6 +318,7 @@ scripts/build.sh teams-service --load && scripts/smoke.sh teams-service # the sm
 scripts/build.sh rusty-teams --load && scripts/smoke.sh rusty-teams     # needs desktop-base built; the build takes about 40 minutes and several GB of disk
 scripts/build.sh console-apps --load && scripts/smoke.sh console-apps   # needs nothing built; the unit tests run in a throwaway Ubuntu image with python3-aiohttp
 scripts/build.sh mcp-gateway --load && scripts/smoke.sh mcp-gateway     # needs nothing built; the unit tests run in a throwaway Ubuntu image with python3-aiohttp and python3-cryptography
+scripts/build.sh call-guest-tools --load && scripts/smoke.sh call-guest-tools # needs nothing built
 python3 -m unittest discover -s scripts/test    # hashes and pull request planning, and the tests of tools/
 python3 scripts/malrunar_image.py tags guacd    # the tags this checkout would publish
 ```

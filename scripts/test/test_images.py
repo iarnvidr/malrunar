@@ -19,7 +19,7 @@ import malrunar_image as mi  # noqa: E402
 
 IGNORE = shutil.ignore_patterns(".git", "__pycache__", "node_modules")
 # Images that use no root pin at all, or only the one named in the test.
-NO_ROOT_PINS = ("media-bridge", "work-browser", "session-kit", "node", "tail-browser-mcp", "thunderbird", "thunderbird-mcp", "msteams-mcp", "teams-service", "rusty-teams", "console-apps", "mcp-gateway", "paseo-runtime", "agent-dev-base")
+NO_ROOT_PINS = ("media-bridge", "work-browser", "session-kit", "node", "tail-browser-mcp", "thunderbird", "thunderbird-mcp", "msteams-mcp", "teams-service", "rusty-teams", "console-apps", "mcp-gateway", "call-guest-tools", "paseo-runtime", "agent-dev-base")
 
 
 def edit_pin(root, key, value):
@@ -63,7 +63,7 @@ class PinScopeTest(CopyCase):
     def test_base_image_bump_does_not_touch_scripts_only_components(self):
         edit_pin(self.head, "UBUNTU_IMAGE", "ubuntu:26.04@sha256:" + "0" * 64)
         changed = self.differing()
-        self.assertTrue({"media-bridge", "work-browser", "node", "tail-browser-mcp", "msteams-mcp", "teams-service", "rusty-teams", "console-apps", "mcp-gateway"}.isdisjoint(changed))
+        self.assertTrue({"media-bridge", "work-browser", "node", "tail-browser-mcp", "msteams-mcp", "teams-service", "rusty-teams", "console-apps", "mcp-gateway", "call-guest-tools"}.isdisjoint(changed))
         self.assertIn("desktop-base", changed)
         self.assertIn("obs-runtime", changed)  # through its parent
 

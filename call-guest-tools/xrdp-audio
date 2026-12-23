@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+set -euo pipefail
+[[ -n "${XRDP_SESSION:-}" && -n "${XRDP_SOCKET_PATH:-}" ]] || exit 0
+module_pid=""
+trap '[[ -z "$module_pid" ]] || kill "$module_pid" 2>/dev/null || true' EXIT
+# Stay with the desktop session and recover when PipeWire starts late or restarts.
+# Only a speaker is created; the call microphone remains the isolated OBS source.
+while [[ -d "$XRDP_SOCKET_PATH" ]]; do
+  if pactl info >/dev/null 2>&1; then
+    if ! pactl list short sinks | grep -qw xrdp-sink; then
+      [[ -z "$module_pid" ]] || kill "$module_pid" 2>/dev/null || true
+      pw-cli -m -d load-module libpipewire-module-xrdp sink.node.latency=2048 \
+        'sink.stream.props={node.name=xrdp-sink node.description=Call-Desktop-Speaker}' </dev/null &
+      module_pid=$!
+    fi
+    pactl set-default-sink call_out 2>/dev/null || true
+    pactl set-default-source obs_virtual_mic 2>/dev/null || true
+  fi
+  sleep 3
+done
