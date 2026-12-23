@@ -74,7 +74,15 @@ flectar.enabled() -> bool                       flectar.register(app, state_dir,
 flectar.page_config(request) -> dict            # app's page config key "flectar"
 rteams.enabled() -> bool                        rteams.register(app, state_dir)
 rteams.page_config(request) -> dict             # app's page config key "rteams"
+rteams.set_call_hooks(app, on_command=None, replay=None)    # optional, after rteams.register()
 ```
+
+`set_call_hooks()` lets a host follow the calls made through the bridge, for example to raise its own alert for a
+ringing call and stop it again. `on_command(body, answer)` (bytes) is called after the backend answered
+`POST /rteams/bridge/call/command` with 200. `replay()` returns complete server-sent events (bytes) that are written
+first to every new `/rteams/bridge/call/events` stream, so a page that opens late still sees a ring that is pending.
+Both are plain functions that run on the event loop and must not block; one that raises is reported to the loop's
+exception handler and changes nothing about the answer or the stream.
 
 `register()` must run before the application starts (it adds middlewares, startup and cleanup hooks and routes).
 `flectar.register()` is called only when the mail routes are registered. The signatures and return shapes are those of

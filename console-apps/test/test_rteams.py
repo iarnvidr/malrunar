@@ -391,6 +391,66 @@ class ProxyTests(RustyCase):
         self.patches[0].start()
 
 
+class CallHookTests(RustyCase):
+    """rteams.set_call_hooks(): what a host may follow."""
+
+    RING = b"data: pending-ring\n\n"
+
+    async def asyncSetUp(self):
+        self.commands, self.broken, self.reported = [], False, []
+        create = console.create_app
+
+        def create_app():
+            app = create()
+            rteams.set_call_hooks(app, on_command=self.on_command, replay=self.replay)
+            return app
+
+        with patch.object(console, "create_app", create_app):
+            await super().asyncSetUp()
+        loop = asyncio.get_running_loop()
+        self.addCleanup(loop.set_exception_handler, loop.get_exception_handler())
+        loop.set_exception_handler(lambda loop, context: self.reported.append(context["message"]))
+
+    def on_command(self, body, answer):
+        if self.broken:
+            raise RuntimeError("broken hook")
+        self.commands.append((body, json.loads(answer)["ok"]))
+
+    def replay(self):
+        if self.broken:
+            raise RuntimeError("broken hook")
+        return [self.RING]
+
+    async def command(self, query=""):
+        return await self.client.post("/rteams/bridge/call/command" + query, headers=OWNER, data=b'{"AcceptRing":{}}')
+
+    async def read(self, path):
+        self.fake.release.set()
+        response = await self.client.get(path, headers=OWNER)
+        self.assertEqual(response.status, 200)
+        return await asyncio.wait_for(response.read(), 5)
+
+    async def test_an_answered_command_reaches_the_hook(self):
+        self.assertEqual((await self.command()).status, 200)
+        self.assertEqual(self.commands, [(b'{"AcceptRing":{}}', True)])
+
+    async def test_a_refused_command_and_other_routes_do_not(self):
+        self.assertEqual((await self.command("?status=409")).status, 409)
+        response = await self.client.post("/rteams/bridge/request", headers=OWNER, data=b"{}")
+        self.assertEqual(response.status, 200)
+        self.assertEqual(self.commands, [])
+
+    async def test_replayed_frames_come_first_on_call_events_only(self):
+        self.assertTrue((await self.read("/rteams/bridge/call/events")).startswith(self.RING + b"event: one"))
+        self.assertNotIn(b"pending-ring", await self.read("/rteams/bridge/realtime/r-1/events"))
+
+    async def test_a_failing_hook_changes_neither_the_answer_nor_the_stream(self):
+        self.broken = True
+        self.assertEqual((await self.command()).status, 200)
+        self.assertTrue((await self.read("/rteams/bridge/call/events")).startswith(b"event: one"))
+        self.assertEqual(self.reported, ["rteams call hook failed"] * 2)
+
+
 class StreamTests(RustyCase):
     async def read_until(self, response, marker, timeout=5):
         data = b""

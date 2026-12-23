@@ -52,6 +52,7 @@ Also here: the per-user setting that says which Teams UI the console shows
 directory.
 """
 import asyncio
+import contextlib
 import hashlib
 import json
 import os
@@ -323,6 +324,10 @@ async def _bridge(request):
                 if upstream.status >= 500 and tail in OFFLINE_ROUTES:
                     return await _offline(request, tail)
                 data = await upstream.read()
+                on_command = _call_hooks(request.app)[0]
+                if on_command and tail == "call/command" and upstream.status == 200:
+                    with _hook():
+                        on_command(body, data)
                 headers = {"Cache-Control": upstream.headers.get("Cache-Control", "no-store")}
                 return web.Response(status=upstream.status, body=data, headers=headers,
                                     content_type=(upstream.content_type or "application/json"))
@@ -501,6 +506,33 @@ async def _video(request, tail):
         return _json_error("Rusty Teams backend is not reachable", 503)
 
 
+# --- call hooks: what a host may follow ----------------------------------------------
+
+@contextlib.contextmanager
+def _hook():
+    """A hook is the host's own code: its failure is reported to the event loop and changes nothing here."""
+    try:
+        yield
+    except Exception as exc:
+        asyncio.get_running_loop().call_exception_handler({"message": "rteams call hook failed", "exception": exc})
+
+
+def set_call_hooks(app, on_command=None, replay=None):
+    """Optional: let the host follow the calls made through the bridge. Call it after register() and before the
+    application starts. Each hook may be left out.
+
+    on_command(body, answer): both bytes, after the backend answered POST call/command with 200.
+    replay(): an iterable of bytes, each a complete server-sent event, written first to every new call/events
+    stream (a ring that is still pending, say).
+
+    Both are plain functions that run on the event loop, so they must not block."""
+    app[CONFIG]["call_hooks"] = (on_command, replay)
+
+
+def _call_hooks(app):
+    return app[CONFIG].get("call_hooks") or (None, None)
+
+
 # --- the call guard -------------------------------------------------------------------
 
 LOOPBACK_ADDRESSES = ("127.0.0.1", "::1")
@@ -551,8 +583,15 @@ async def _stream(request, url):
             response = web.StreamResponse(status=200, headers={"Content-Type": "text/event-stream", "Cache-Control": "no-store",
                                                                "X-Accel-Buffering": "no"})
             await response.prepare(request)
+            replay = _call_hooks(request.app)[1]
             pending = None
             try:
+                if replay and request.path == BRIDGE_PREFIX + "call/events":
+                    frames = []
+                    with _hook():
+                        frames = list(replay())
+                    for frame in frames:
+                        await response.write(frame)
                 while True:
                     pending = asyncio.ensure_future(upstream.content.readany())
                     while True:
