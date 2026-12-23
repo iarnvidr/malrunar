@@ -383,7 +383,11 @@ def _disk_snapshot(state_dir):
     if type(expected) is not int or expected != len(body):
         return 503, None, None
     etag = meta.get("etag")
-    if not isinstance(etag, str) or not ETAG.fullmatch(etag):
+    # meta.json holds the bare tag and the backend sends it in quotes: the same answer here, because a page
+    # compares the header with the description.
+    if isinstance(etag, str) and ETAG.fullmatch(f'"{etag}"'):
+        etag = f'"{etag}"'
+    elif not isinstance(etag, str) or not ETAG.fullmatch(etag):
         etag = '"disk-%d-%s"' % (len(body), hashlib.sha256(raw).hexdigest()[:16])
     return 200, body, etag
 

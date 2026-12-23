@@ -1,0 +1,121 @@
+diff --git a/crates/app/src/call/overlay.rs b/crates/app/src/call/overlay.rs
+index a209c85..2f956d5 100644
+--- a/crates/app/src/call/overlay.rs
++++ b/crates/app/src/call/overlay.rs
+@@ -450,7 +450,10 @@ impl CallWindows {
+         }
+         self.ticks = self.ticks.wrapping_add(1);
+         let slow = self.ticks % SLOW_TICK_EVERY == 0;
+-        self.sync_stage(cx);
++        // AppShell hosts the stage inline on single-window web platforms.
++        if !cfg!(target_arch = "wasm32") {
++            self.sync_stage(cx);
++        }
+         self.refresh_stage_window();
+         self.sync_viewing(cx);
+         self.sync_share(slow, cx);
+diff --git a/crates/app/src/views/call_window.rs b/crates/app/src/views/call_window.rs
+index ac53216..dfe5ba5 100644
+--- a/crates/app/src/views/call_window.rs
++++ b/crates/app/src/views/call_window.rs
+@@ -74,11 +74,14 @@ impl CallWindowView {
+                     .update(cx, |state, cx| state.release_push_to_talk(cx));
+             }
+         });
+-        let closing_app = app.clone();
+-        window.on_window_should_close(cx, move |_, cx| {
+-            leave_or_dismiss(&closing_app, cx);
+-            true
+-        });
++        #[cfg(not(target_arch = "wasm32"))]
++        {
++            let closing_app = app.clone();
++            window.on_window_should_close(cx, move |_, cx| {
++                leave_or_dismiss(&closing_app, cx);
++                true
++            });
++        }
+         let focus = cx.focus_handle();
+         window.focus(&focus, cx);
+         let viewer_app = app.clone();
+@@ -289,7 +292,10 @@ impl Render for CallWindowView {
+         );
+         elevation::set_app_modal_layers(window, open_dialogs, cx);
+         self.sync_fullscreen(fullscreen, window);
+-        let title_bar = (!fullscreen).then(|| self.title_bar(title, cx));
++        // The browser hosts this view in the main window. Its native close
++        // action must never remove that window when the user leaves.
++        let title_bar = (!fullscreen && !cfg!(target_arch = "wasm32"))
++            .then(|| self.title_bar(title, cx));
+         let release_app = self.app.clone();
+         let modifier_app = self.app.clone();
+         let escape_app = self.app.clone();
+diff --git a/crates/app/src/views/shell.rs b/crates/app/src/views/shell.rs
+index 7c1aeca..80c7e2c 100644
+--- a/crates/app/src/views/shell.rs
++++ b/crates/app/src/views/shell.rs
+@@ -281,6 +281,8 @@ pub struct AppShell {
+     switcher: Option<Entity<Switcher>>,
+     notifications: Entity<NotificationCenter>,
+     _call_windows: Entity<CallWindows>,
++    #[cfg(target_arch = "wasm32")]
++    call_stage: Option<Entity<super::call_window::CallWindowView>>,
+     forward_dialog: Option<Entity<ForwardDialog>>,
+     lightbox: Option<Lightbox>,
+     status_dialog: Option<Entity<StatusMessageDialog>>,
+@@ -526,6 +528,17 @@ impl AppShell {
+         let calendar = cx.new(|cx| CalendarView::new(state.clone(), cx));
+         let rail = cx.new(|cx| RailView::new(state.clone(), activity.clone(), sidebar.clone(), cx));
+         let conversation = cx.new(|cx| ConversationView::new(state.clone(), window, cx));
++        // The web platform has one window. Prejoin and cancel only notify the
++        // state entity, so shell events alone miss the transition into a meeting.
++        #[cfg(target_arch = "wasm32")]
++        cx.observe(&state, |shell, app, cx| {
++            let state = app.read(cx);
++            let wanted = state.prejoin.is_some() || state.call.is_some() || state.call_end.is_some();
++            if wanted != shell.call_stage.is_some() {
++                cx.notify();
++            }
++        })
++        .detach();
+         let subscription =
+             cx.subscribe_in(&state, window, |this, _, event: &AppEvent, window, cx| {
+                 if matches!(event, AppEvent::Sidebar | AppEvent::Status) {
+@@ -646,6 +659,8 @@ impl AppShell {
+             switcher: None,
+             notifications,
+             _call_windows: call_windows,
++            #[cfg(target_arch = "wasm32")]
++            call_stage: None,
+             forward_dialog: None,
+             lightbox: None,
+             status_dialog: None,
+@@ -1521,6 +1536,20 @@ impl AppShell {
+ 
+ impl Render for AppShell {
+     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
++        #[cfg(target_arch = "wasm32")]
++        {
++            let state = self.state.read(cx);
++            if state.prejoin.is_some() || state.call.is_some() || state.call_end.is_some() {
++                let stage = self.call_stage.get_or_insert_with(|| {
++                    let app = self.state.clone();
++                    cx.new(|cx| super::call_window::CallWindowView::new(app, window, cx))
++                });
++                return stage.clone().into_any_element();
++            }
++            if self.call_stage.take().is_some() {
++                window.focus(&self.focus_handle, cx);
++            }
++        }
+         let open_dialogs = [
+             self.state.read(cx).task_dialog.is_some(),
+             self.forward_dialog.is_some(),
+@@ -1885,6 +1914,7 @@ impl Render for AppShell {
+             .children(self.settings_dialog.clone())
+             .children(self.profile_card.clone())
+             .child(crate::frame_log::probe("last"))
++            .into_any_element()
+     }
+ }
+ 
