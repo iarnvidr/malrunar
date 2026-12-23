@@ -1,5 +1,6 @@
 """Focused checks for exact PR-tested image candidate evidence."""
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -93,6 +94,28 @@ class GitHubRedirectTests(unittest.TestCase):
         with mock.patch.object(candidate.urllib.request.OpenerDirector, "open", side_effect=fail) as open_request, \
                 mock.patch.object(candidate.time, "sleep") as sleep:
             with self.assertRaisesRegex(ValueError, "HTTP 503 for api.github.com/repos"):
+                candidate.open_github_request(request, timeout=1)
+        self.assertEqual(open_request.call_count, 4)
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [1, 2, 4])
+
+    def test_dropped_connection_is_retried_before_accepting_evidence(self):
+        request = candidate.urllib.request.Request("https://api.github.com/repos/iarnvidr/malrunar")
+        dropped = http.client.RemoteDisconnected("Remote end closed connection without response")
+        successful_response = io.BytesIO(b'{"sha":"trusted"}')
+        with mock.patch.object(candidate.urllib.request.OpenerDirector, "open",
+                               side_effect=[dropped, successful_response]) as open_request, \
+                mock.patch.object(candidate.time, "sleep") as sleep:
+            self.assertIs(candidate.open_github_request(request, timeout=1), successful_response)
+        self.assertEqual(open_request.call_count, 2)
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [1])
+
+    def test_dropped_connection_retries_are_bounded(self):
+        request = candidate.urllib.request.Request("https://api.github.com/repos/iarnvidr/malrunar")
+        dropped = http.client.RemoteDisconnected("Remote end closed connection without response")
+        with mock.patch.object(candidate.urllib.request.OpenerDirector, "open",
+                               side_effect=dropped) as open_request, \
+                mock.patch.object(candidate.time, "sleep") as sleep:
+            with self.assertRaises(http.client.RemoteDisconnected):
                 candidate.open_github_request(request, timeout=1)
         self.assertEqual(open_request.call_count, 4)
         self.assertEqual([c.args[0] for c in sleep.call_args_list], [1, 2, 4])
