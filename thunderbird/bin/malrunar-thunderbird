@@ -47,7 +47,13 @@ while true; do
 
     tb_log "starting Thunderbird ($TB_APP/thunderbird) on profile $profile, display ${display}"
     # --no-remote: never hand the start over to some other Thunderbird that answers on the same display
-    "$TB_APP/thunderbird" --no-remote --profile "$profile" ${extra_args[@]+"${extra_args[@]}"} &
+    tb_clear_run_files
+    if [ -n "${MALRUNAR_THUNDERBIRD_SIGNED_OUT_MARKER:-}" ]; then
+        "$TB_APP/thunderbird" --no-remote --profile "$profile" ${extra_args[@]+"${extra_args[@]}"} \
+            2> >(tb_watch_sign_out "$MALRUNAR_THUNDERBIRD_SIGNED_OUT_MARKER") &
+    else
+        "$TB_APP/thunderbird" --no-remote --profile "$profile" ${extra_args[@]+"${extra_args[@]}"} &
+    fi
     tb_pid=$!
     if [ -n "$pid_file" ]; then
         mkdir -p "$(dirname "$pid_file")"

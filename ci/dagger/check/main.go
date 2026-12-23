@@ -71,6 +71,7 @@ func (m *MalrunarCi) checksOutput(ctx context.Context, source *dagger.Directory)
 		{"session-kit", []string{"python3", "-m", "unittest", "discover", "-s", "session-kit/test", "-v"}},
 		{"thunderbird", []string{"python3", "-I", "-m", "unittest", "discover", "-s", "thunderbird/test", "-v"}},
 		{"thunderbird-mcp", []string{"python3", "-m", "unittest", "discover", "-s", "thunderbird-mcp/test/consumer-tools", "-v"}},
+		{"work-browser", []string{"python3", "-m", "unittest", "discover", "-s", "work-browser/test", "-v"}},
 		{"devops-service", []string{"python3", "-m", "unittest", "discover", "-s", "devops-service/test", "-p", "test_*.py", "-v"}},
 		{"browser-launcher", []string{"bash", "work-browser/test/launcher-test.sh"}},
 		{"teams-common", []string{"bash", "msteams-mcp/test/unit/common.test.sh"}},

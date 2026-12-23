@@ -47,6 +47,9 @@ while true; do
     wb_prepare_profile
     wb_ensure_bus
     wb_clean_stale_profile "$profile"
+    if [ -n "${MALRUNAR_WORK_BROWSER_GRANT_EXTENSION:-}" ] || [ "${MALRUNAR_WORK_BROWSER_ALLOW_MEDIA:-0}" = 1 ]; then
+        timeout 60 "$here/malrunar-work-browser-prepare" "$profile" || true
+    fi
 
     wb_log "starting Firefox ($WB_FIREFOX) on profile $profile, display ${display}"
     "$WB_FIREFOX" -profile "$profile" -new-instance ${extra_args[@]+"${extra_args[@]}"} ${urls[@]+"${urls[@]}"} &

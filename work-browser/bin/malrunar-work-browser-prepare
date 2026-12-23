@@ -1,0 +1,235 @@
+#!/usr/bin/env python3
+"""Optional profile preparation, run by the launcher right before Firefox starts. Nothing happens unless asked.
+
+It must never block or fail the start: every problem becomes one JSON log line and the exit status is 0.
+
+  1. MALRUNAR_WORK_BROWSER_GRANT_EXTENSION=<add-on id> with MALRUNAR_WORK_BROWSER_GRANT_PERMISSIONS and/or
+     MALRUNAR_WORK_BROWSER_GRANT_ORIGINS (space separated): grants that add-on these optional permissions, in
+     <profile>/extension-preferences.json, leaving every other entry alone. Firefox rewrites the file when it exits,
+     so it is only edited while no Firefox holds the profile.
+  2. MALRUNAR_WORK_BROWSER_ALLOW_MEDIA=1: camera and microphone allowed for EVERY site, through a managed block in
+     <profile>/user.js (other lines that set those preferences are removed; every other line is kept).
+
+Usage: malrunar-work-browser-prepare [profile-dir]
+"""
+import fcntl
+import json
+import os
+import re
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+PREFIX = "MALRUNAR_WORK_BROWSER_"
+PREFS = (("permissions.default.camera", "1"), ("permissions.default.microphone", "1"),
+         ("media.navigator.permission.disabled", "true"))
+BEGIN = "// BEGIN malrunar-work-browser-media (managed by malrunar-work-browser-prepare, rewritten on every start)"
+END = "// END malrunar-work-browser-media"
+_PREF_LINE = re.compile(r'^\s*(?:user_)?pref\(\s*["\'](?P<key>[^"\']+)["\']')
+
+
+def log(step, result, **details):
+    try:
+        print(json.dumps({"ts": int(time.time()), "step": step, "result": result, **details}, sort_keys=True), flush=True)
+    except Exception:  # logging must not be able to fail the start
+        pass
+
+
+def atomic_write(path, data, default_mode=0o644):
+    """Write next to the target and rename over it; keep the existing mode and owner."""
+    path = Path(path)
+    try:
+        status = path.stat()
+        mode, owner = status.st_mode & 0o7777, (status.st_uid, status.st_gid)
+    except FileNotFoundError:
+        mode, owner = default_mode, None
+    descriptor, temporary = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temporary, mode)
+        if owner is not None:
+            try:
+                os.chown(temporary, *owner)
+            except OSError:
+                pass  # only possible when not the owner; the replacement is created by the owner anyway
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+
+
+def pid_is_firefox(pid, proc=Path("/proc")):
+    """True when the pid exists and is a Firefox (a stale lock from an earlier container may name a reused pid)."""
+    try:
+        command = (proc / str(pid) / "cmdline").read_bytes().split(b"\0")[0].decode(errors="replace")
+    except OSError:
+        return False
+    return "firefox" in os.path.basename(command).lower() or "firefox" in command.lower()
+
+
+def profile_holder(profile, proc=Path("/proc"), own_pid=None):
+    """A short reason string when a running Firefox holds the profile, otherwise None."""
+    own_pid = os.getpid() if own_pid is None else own_pid
+    lock = Path(profile) / "lock"
+    try:
+        target = os.readlink(lock)  # "<ip>:+<pid>"
+        match = re.search(r"\+(\d+)$", target)
+        if match and pid_is_firefox(int(match.group(1)), proc):
+            return f"lock names running firefox pid {match.group(1)}"
+    except OSError:
+        pass
+    parentlock = Path(profile) / ".parentlock"
+    try:
+        descriptor = os.open(parentlock, os.O_RDWR)
+    except OSError:
+        descriptor = None
+    if descriptor is not None:
+        try:
+            fcntl.lockf(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.lockf(descriptor, fcntl.LOCK_UN)
+        except OSError:
+            return ".parentlock is locked"
+        finally:
+            os.close(descriptor)
+    try:
+        entries = list(proc.iterdir())
+    except OSError:
+        entries = []
+    needle = str(profile).encode()
+    for entry in entries:
+        if not entry.name.isdigit() or int(entry.name) == own_pid:
+            continue
+        try:
+            command = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        if needle in command and b"firefox" in command.lower():
+            return f"process {entry.name} uses the profile"
+    return None
+
+
+def grant_permissions(profile, extension, permissions, origins, proc=Path("/proc")):
+    """Grant one add-on optional permissions and origins. Returns (result, details)."""
+    path = Path(profile) / "extension-preferences.json"
+    try:
+        original = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return "skipped", {"reason": "extension-preferences.json missing"}
+    except (OSError, ValueError):
+        return "skipped", {"reason": "extension-preferences.json unreadable"}
+    try:
+        data = json.loads(original)
+    except ValueError:
+        return "skipped", {"reason": "extension-preferences.json malformed"}
+    if not isinstance(data, dict):
+        return "skipped", {"reason": "extension-preferences.json is not an object"}
+    entry = data.get(extension)
+    if entry is not None and not isinstance(entry, dict):
+        return "skipped", {"reason": "the add-on entry is not an object"}
+    created = entry is None
+    entry = dict(entry or {})
+    for key, wanted in (("permissions", permissions), ("origins", origins)):
+        current = entry.get(key, [])
+        if not isinstance(current, list):
+            return "skipped", {"reason": f"the add-on's {key} is not a list"}
+        entry[key] = current + [value for value in wanted if value not in current]
+    if created:
+        entry["data_collection"] = []
+    if data.get(extension) == entry:
+        return "unchanged", {}
+    holder = profile_holder(profile, proc)
+    if holder:
+        return "skipped", {"reason": f"firefox holds the profile ({holder})"}
+    data[extension] = entry
+    atomic_write(path, json.dumps(data, separators=(",", ":"), ensure_ascii=False))
+    return "merged", {"permissions": entry["permissions"], "origins_granted": len(entry["origins"])}
+
+
+def managed_block():
+    return [BEGIN, *(f'user_pref("{key}", {value});' for key, value in PREFS), END]
+
+
+def render_user_js(existing):
+    """user.js text with exactly one managed block at the end and no other line setting one of its preferences."""
+    ours = {key for key, _ in PREFS}
+    kept, block = [], None
+    for line in existing.splitlines():
+        if block is None and line.strip() == BEGIN:
+            block = []
+        elif block is not None:
+            if line.strip() == END:
+                block = None
+            else:
+                block.append(line)
+        else:
+            kept.append(line)
+    if block is not None:  # a block that never ended (hand-edited): drop only the marker, keep what followed it
+        kept.extend(block)
+    kept = [line for line in kept
+            if not ((match := _PREF_LINE.match(line)) and match.group("key") in ours)]
+    while kept and not kept[-1].strip():
+        kept.pop()
+    return "\n".join([*kept, *([""] if kept else []), *managed_block()]) + "\n"
+
+
+def write_user_js(profile):
+    path = Path(profile) / "user.js"
+    try:
+        existing = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        existing = ""
+    except (OSError, ValueError):
+        return "skipped", {"reason": "user.js unreadable"}
+    updated = render_user_js(existing)
+    if updated == existing:
+        return "unchanged", {}
+    atomic_write(path, updated)
+    return "written", {"preferences": [key for key, _ in PREFS]}
+
+
+def prepare(profile, proc=Path("/proc"), env=None):
+    """Run the steps that were asked for; every failure is contained and logged."""
+    env = os.environ if env is None else env
+    steps = []
+    extension = env.get(PREFIX + "GRANT_EXTENSION")
+    if extension:
+        permissions = (env.get(PREFIX + "GRANT_PERMISSIONS") or "").split()
+        origins = (env.get(PREFIX + "GRANT_ORIGINS") or "").split()
+        steps.append(("extension-permissions",
+                      lambda: grant_permissions(profile, extension, permissions, origins, proc)))
+    profile = Path(profile)
+    if env.get(PREFIX + "ALLOW_MEDIA") == "1":
+        steps.append(("user-js", lambda: write_user_js(profile)))
+    if not steps:
+        return
+    if not profile.is_dir():
+        log("profile", "skipped", reason="profile directory missing")
+        return
+    for step, action in steps:
+        try:
+            result, details = action()
+            log(step, result, **details)
+        except Exception as error:  # nothing may stop the browser from starting
+            log(step, "error", error=type(error).__name__)
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    try:
+        profile = argv[0] if argv else os.environ.get(PREFIX + "PROFILE_DIR") or str(
+            Path.home() / ".config" / "malrunar-work-browser" / "profile")
+        prepare(profile)
+    except Exception as error:
+        log("prepare", "error", error=type(error).__name__)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
