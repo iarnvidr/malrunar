@@ -14,12 +14,12 @@ PAGE = ("              const page = results.slice(effectiveOffset, effectiveOffs
 GET_MESSAGE_FIELDS = ("                      date: msgHdr.date ? new Date(msgHdr.date / 1000).toISOString() : null,\n"
                       "                      tags: msgTags,\n"
                       "                      body,\n")
-CALL_SEARCH = ('                  return await searchMessages(args.query || "", args.folderPath, args.startDate, args.endDate, '
+DISPATCH_SEARCH = ('                  return await searchMessages(args.query || "", args.folderPath, args.startDate, args.endDate, '
                'args.maxResults, args.offset, args.sortOrder, args.unreadOnly, args.flaggedOnly, args.tag, '
                'args.includeSubfolders, args.countOnly, args.searchBody, args.dedupByMessageId);\n')
-CALL_RECENT = ("                  return getRecentMessages(args.folderPath, args.daysBack, args.maxResults, args.offset, "
+DISPATCH_RECENT = ("                  return getRecentMessages(args.folderPath, args.daysBack, args.maxResults, args.offset, "
                "args.unreadOnly, args.flaggedOnly, args.includeSubfolders);\n")
-CALL_GET_MESSAGE = ('                case "getMessage":\n'
+DISPATCH_GET_MESSAGE = ('                case "getMessage":\n'
                     '                  return await getMessage(')
 TOOL_GET_MESSAGE = '      {\n        name: "getMessage",\n'
 SEARCH_DESCRIPTION = ('        description: "Search message headers and return IDs/folder paths you can use with getMessage to read '
@@ -106,16 +106,16 @@ def apply(api, helper, time_zone):
                                                   "                      ...mfMessageFields(msgHdr, msgHdr.folder),\n"
                                                   "                      body,\n"), "getMessage fields")
     api = replace_once(
-        api, CALL_SEARCH,
-        CALL_SEARCH.replace("return await searchMessages(", "return mfAnnotateSearch(await searchMessages(")
+        api, DISPATCH_SEARCH,
+        DISPATCH_SEARCH.replace("return await searchMessages(", "return mfAnnotateSearch(await searchMessages(")
         .replace("args.maxResults, args.offset,", "args.maxResults, mfOffsetFor(args),")
         .replace("args.dedupByMessageId);", "args.dedupByMessageId), args);"), "the searchMessages call")
     api = replace_once(
-        api, CALL_RECENT,
-        CALL_RECENT.replace("return getRecentMessages(", "return mfAnnotateSearch(getRecentMessages(")
+        api, DISPATCH_RECENT,
+        DISPATCH_RECENT.replace("return getRecentMessages(", "return mfAnnotateSearch(getRecentMessages(")
         .replace("args.maxResults, args.offset,", "args.maxResults, mfOffsetFor(args),")
         .replace("args.includeSubfolders);", "args.includeSubfolders), {});"), "the getRecentMessages call")
-    api = replace_once(api, CALL_GET_MESSAGE, NEW_CASES + CALL_GET_MESSAGE, "the getMessage case")
+    api = replace_once(api, DISPATCH_GET_MESSAGE, NEW_CASES + DISPATCH_GET_MESSAGE, "the getMessage case")
     api = replace_once(api, TOOL_GET_MESSAGE, NEW_TOOLS + TOOL_GET_MESSAGE, "the getMessage tool")
     api = replace_once(
         api, SEARCH_DESCRIPTION,

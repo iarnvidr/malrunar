@@ -44,7 +44,7 @@ def fields_fixture():
         + mf.SEARCH_DEDUP_PROPERTY + '": "x" },\n',
         mf.TOOL_GET_MESSAGE, mf.GET_MESSAGE_DESCRIPTION, mf.RECENT_SUBFOLDERS_PROPERTY + ' Default: true." },\n',
         mf.PAGINATE, mf.PAGE, "            }\n", mf.GET_MESSAGE_FIELDS,
-        mf.CALL_SEARCH, mf.CALL_GET_MESSAGE, "args.messageId);\n", mf.CALL_RECENT,
+        mf.DISPATCH_SEARCH, mf.DISPATCH_GET_MESSAGE, "args.messageId);\n", mf.DISPATCH_RECENT,
     ])
 
 
@@ -52,7 +52,7 @@ class MailFieldsTests(unittest.TestCase):
     def test_every_edit_is_applied_once_and_nothing_existing_is_removed(self):
         after = mf.apply(fields_fixture(), HELPER, "Europe/Berlin")
         for kept in (mf.PAGINATE, mf.PAGE, mf.GET_MESSAGE_FIELDS.replace("                      body,\n", ""),
-                     mf.CALL_GET_MESSAGE, mf.SEARCH_DEDUP_PROPERTY, mf.RECENT_SUBFOLDERS_PROPERTY):
+                     mf.DISPATCH_GET_MESSAGE, mf.SEARCH_DEDUP_PROPERTY, mf.RECENT_SUBFOLDERS_PROPERTY):
             self.assertIn(kept, after)
         self.assertEqual(after.count("BEGIN MALRUNAR MAIL FIELDS"), 1)
         self.assertEqual(after.count("mfDecoratePage(page);"), 1)
@@ -67,7 +67,7 @@ class MailFieldsTests(unittest.TestCase):
         self.assertNotIn("{TIME_ZONE}", after)
 
     def test_a_missing_or_repeated_anchor_fails_the_build(self):
-        for anchor in (mf.PAGINATE, mf.PAGE, mf.GET_MESSAGE_FIELDS, mf.CALL_SEARCH, mf.CALL_RECENT, mf.CALL_GET_MESSAGE,
+        for anchor in (mf.PAGINATE, mf.PAGE, mf.GET_MESSAGE_FIELDS, mf.DISPATCH_SEARCH, mf.DISPATCH_RECENT, mf.DISPATCH_GET_MESSAGE,
                        mf.TOOL_GET_MESSAGE, mf.SEARCH_DESCRIPTION, mf.SEARCH_DEDUP_PROPERTY, mf.RECENT_SUBFOLDERS_PROPERTY,
                        mf.GET_MESSAGE_DESCRIPTION):
             base = fields_fixture()
@@ -98,7 +98,7 @@ class ApplyTests(unittest.TestCase):
             archive.writestr("manifest.json", json.dumps({"version": "1.2.3.209984"}))
             # the patches' context already holds the getRecentMessages call
             archive.writestr("mcp_server/api.js",
-                             before_side("extension/mcp_server/api.js") + fields_fixture().replace(mf.CALL_RECENT, ""))
+                             before_side("extension/mcp_server/api.js") + fields_fixture().replace(mf.DISPATCH_RECENT, ""))
         (self.component / "mcp-bridge.cjs").write_text(before_side("mcp-bridge.cjs") + "await fs.promises.realpath(filePath)\n")
         self.env = {"MALRUNAR_THUNDERBIRD_MCP_DIR": str(self.component), "MALRUNAR_THUNDERBIRD_APP": str(self.app)}
 
