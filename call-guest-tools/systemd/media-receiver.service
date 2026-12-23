@@ -1,0 +1,18 @@
+[Unit]
+Description=Received host media to virtual camera and microphone
+After=pipewire.service pipewire-pulse.service
+Wants=pipewire.service pipewire-pulse.service
+
+[Service]
+Type=simple
+# The controller address is deployment-specific: set MALRUNAR_CALL_GUEST_TOOLS_CONTROLLER_URL (and any other
+# MALRUNAR_CALL_GUEST_TOOLS_* setting) in this file.
+EnvironmentFile=-%h/.config/malrunar-call-guest-tools/endpoint.env
+ExecStart=/opt/malrunar/call-guest-tools/endpoint/media-receiver
+Restart=always
+RestartPreventExitStatus=78
+RestartSec=3
+TimeoutStopSec=5
+
+[Install]
+WantedBy=default.target

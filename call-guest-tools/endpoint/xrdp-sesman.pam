@@ -1,0 +1,12 @@
+#%PAM-1.0
+auth required pam_env.so readenv=1
+auth required pam_env.so readenv=1 envfile=/etc/default/locale
+# MALRUNAR_CALL_GUEST_TOOLS_RDP_USER and ..._RDP_SECRET_FILE come from this deployment-supplied file.
+auth required pam_env.so readenv=1 envfile=/etc/malrunar-call-guest-tools/xrdp.env
+auth required pam_exec.so quiet expose_authtok /opt/malrunar/call-guest-tools/endpoint/xrdp-auth
+auth optional pam_gnome_keyring.so
+auth required pam_permit.so
+@include common-account
+@include common-session
+session optional pam_gnome_keyring.so auto_start
+@include common-password

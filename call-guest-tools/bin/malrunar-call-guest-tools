@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# The supervisord program of the call-guest-tools component: the capture API, as the desktop user named by
+# MALRUNAR_CALL_GUEST_TOOLS_USER. Every setting is a MALRUNAR_CALL_GUEST_TOOLS_* variable (../README.md).
+# A missing dependency or setting ends it with status 78 and a message that names it.
+set -euo pipefail
+
+die() { echo "malrunar-call-guest-tools: configuration error: $*" >&2; exit 78; }
+
+if [ "${MALRUNAR_CALL_GUEST_TOOLS_ENABLED:-1}" = 0 ]; then
+    echo 'malrunar-call-guest-tools: MALRUNAR_CALL_GUEST_TOOLS_ENABLED=0: not starting' >&2
+    exit 0
+fi
+self="$(readlink -f "${BASH_SOURCE[0]}")"
+root="$(cd "$(dirname "$self")/.." && pwd)"
+command -v python3 >/dev/null 2>&1 || die 'python3 is not installed'
+
+if [ "$(id -u)" -eq 0 ]; then
+    user="${MALRUNAR_CALL_GUEST_TOOLS_USER:-}"
+    [ -n "$user" ] || die 'MALRUNAR_CALL_GUEST_TOOLS_USER is required when started as root (the capture API must not run as root)'
+    entry="$(getent passwd "$user")" || die "MALRUNAR_CALL_GUEST_TOOLS_USER: there is no user named $user"
+    uid="$(printf '%s' "$entry" | cut -d: -f3)"
+    gid="$(printf '%s' "$entry" | cut -d: -f4)"
+    home="$(printf '%s' "$entry" | cut -d: -f6)"
+    [ "$uid" -ne 0 ] || die 'MALRUNAR_CALL_GUEST_TOOLS_USER must not be root'
+    state="${MALRUNAR_CALL_GUEST_TOOLS_STATE_FILE:-/run/malrunar-call-guest-tools/state.json}"
+    install -d -o "$uid" -g "$gid" -m 0750 "$(dirname "$state")"
+    if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "/run/user/$uid" ]; then export XDG_RUNTIME_DIR="/run/user/$uid"; fi
+    cd /
+    exec setpriv --reuid="$uid" --regid="$gid" --init-groups env HOME="$home" "$self" "$@"
+fi
+cd /
+exec python3 -I "$root/capture-api.py"

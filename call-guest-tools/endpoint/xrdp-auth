@@ -1,0 +1,26 @@
+#!/bin/sh
+# PAM helper (pam_exec expose_authtok): accept the password staged in a secret file for one desktop user.
+# A missing setting ends with status 78, which PAM treats as a refusal.
+set -eu
+
+die() { echo "xrdp-auth: configuration error: $1 is required but not set" >&2; exit 78; }
+[ -n "${MALRUNAR_CALL_GUEST_TOOLS_RDP_USER:-}" ] || die MALRUNAR_CALL_GUEST_TOOLS_RDP_USER
+[ "${PAM_USER:-}" = "$MALRUNAR_CALL_GUEST_TOOLS_RDP_USER" ] || exit 1
+[ "${PAM_TYPE:-auth}" = "auth" ] || exit 0
+secret_file="${MALRUNAR_CALL_GUEST_TOOLS_RDP_SECRET_FILE:-}"
+[ -n "$secret_file" ] || die MALRUNAR_CALL_GUEST_TOOLS_RDP_SECRET_FILE
+[ -r "$secret_file" ] || exit 1
+
+supplied="$(cat)"
+expected="$(cat "$secret_file")"
+# An explicit status, not the last command's: under `set -e` a failure of
+# the FIRST test in an && list is ignored, so the old
+# `[ -n "$supplied" ] && [ "$supplied" = "$expected" ]` let an EMPTY password
+# fall through to `unset` and exit 0 -- accepted.
+status=1
+if [ -n "$supplied" ] && [ -n "$expected" ] && [ "$supplied" = "$expected" ]; then
+  status=0
+fi
+
+unset supplied expected
+exit "$status"

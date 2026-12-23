@@ -265,6 +265,12 @@ code: the image it is copied into provides Python and `aiohttp` (Apache-2.0; wit
 image of the pinned Ubuntu release with `python3`, `python3-aiohttp` and `python3-cryptography` from the apt snapshot;
 that image is never published.
 
+## call-guest-tools
+
+`call-guest-tools` is Apache-2.0 and contains Python, shell, JavaScript, HTML and unit files of its own only. It carries no third-party
+code. Build-time only: its tests run in a throwaway image of the pinned Ubuntu release with `python3`, `ffmpeg` and `nodejs`
+from the apt snapshot; that image is never published.
+
 ## apps/desktop-wrapper (not part of any image)
 
 The macOS app is Apache-2.0 (the recipe and its own code). It is built with Tauri v2 and its crates
