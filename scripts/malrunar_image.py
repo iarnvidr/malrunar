@@ -65,6 +65,7 @@ IMAGES = {
     "rusty-teams": None,
     "console-apps": None,
     "mcp-gateway": None,
+    "az-mcp-forwarder": None,
     "teams-call": None,
     "call-guest-tools": None,
     "devops-service": None,
