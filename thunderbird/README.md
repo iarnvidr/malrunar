@@ -46,6 +46,7 @@ directory to keep the mailbox.
 | `/opt/malrunar/thunderbird/consumer/` | What a consumer may apply to its own copy at its own build, see below |
 | `/opt/malrunar/thunderbird/SOURCE.txt`, `LICENSE-MPL-2.0` | Where the release and its source come from; the Mozilla Public License 2.0 |
 | `/etc/supervisor/conf.d/malrunar-thunderbird.conf` | The supervisord program `thunderbird` |
+| `/opt/malrunar/thunderbird/bin/malrunar-thunderbird-watchdog`, `/etc/supervisor/conf.d/malrunar-thunderbird-watchdog.conf` | The optional add-on watchdog |
 
 Nothing is added to `PATH`; call `/opt/malrunar/thunderbird/app/thunderbird`.
 
@@ -64,6 +65,18 @@ All variables are optional except the user when the program starts as root (supe
 | `MALRUNAR_THUNDERBIRD_PID_FILE` | none | Write the Thunderbird pid here while it runs |
 | `MALRUNAR_THUNDERBIRD_RETRY_SECONDS` | `10` | Wait before looking for a display again, and before restarting Thunderbird after it exits |
 | `MALRUNAR_THUNDERBIRD_ENABLED` | `1` | `0` makes the launcher exit with status 0 without starting Thunderbird |
+
+| `MALRUNAR_THUNDERBIRD_CLEAR_CONNECTION_FILE` | `0` | `1` removes the MCP add-on's connection file before each start, so a file that exists belongs to this run |
+| `MALRUNAR_THUNDERBIRD_MCP_CONNECTION_FILE` | `/tmp/thunderbird-mcp/connection.json` | That file (also read by the watchdog) |
+| `MALRUNAR_THUNDERBIRD_SIGNED_OUT_MARKER` | none | A file that gets the time when the mail provider rejects the saved OAuth token (`invalid_grant`); removed at each start |
+| `MALRUNAR_THUNDERBIRD_WATCHDOG_ENABLED` | `0` | `1` runs the watchdog below |
+| `MALRUNAR_THUNDERBIRD_WATCHDOG_PROGRAM` | `thunderbird` | The supervisord program it checks and restarts |
+| `MALRUNAR_THUNDERBIRD_WATCHDOG_SUPERVISOR_CONF` | `/etc/supervisor/supervisord.conf` | The configuration `supervisorctl` uses |
+| `MALRUNAR_THUNDERBIRD_WATCHDOG_STATE_FILE` | `/run/malrunar-thunderbird-watchdog.json` | Where its counters are kept |
+
+With the [`thunderbird-mcp`](../thunderbird-mcp/) add-on installed, the watchdog (supervisord program
+`thunderbird-watchdog`) restarts Thunderbird when the add-on is not serving: after 3 bad checks, 30 seconds apart,
+of a program that has run for more than 2 minutes, at most 3 times an hour.
 
 supervisord passes its own environment to the program, so `docker run -e`, compose `environment:` or
 `ENV` in your image are all that is needed.

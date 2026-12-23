@@ -111,3 +111,28 @@ tb_clean_stale_profile() {
         rm -f "$profile/lock" "$profile/.parentlock"
     fi
 }
+
+# Before each start: remove the add-on's connection file of an earlier run (MALRUNAR_THUNDERBIRD_CLEAR_CONNECTION_FILE=1),
+# so that a file that exists belongs to this run, and the sign-out marker, which describes the last run only.
+tb_clear_run_files() {
+    local marker="${MALRUNAR_THUNDERBIRD_SIGNED_OUT_MARKER:-}"
+    if [ "${MALRUNAR_THUNDERBIRD_CLEAR_CONNECTION_FILE:-0}" = 1 ]; then
+        rm -f "${MALRUNAR_THUNDERBIRD_MCP_CONNECTION_FILE:-/tmp/thunderbird-mcp/connection.json}"
+    fi
+    if [ -n "$marker" ]; then
+        (umask 077 && mkdir -p "$(dirname "$marker")")
+        rm -f "$marker"
+    fi
+}
+
+# Copy Thunderbird's stderr through, and write the time to $1 when the mail provider rejects the saved OAuth token
+# (Thunderbird logs "mailnews.oauth ... invalid_grant"), so that something else can show "signed out".
+tb_watch_sign_out() {
+    local marker="$1" line
+    while IFS= read -r line || [ -n "$line" ]; do
+        printf '%s\n' "$line" >&2
+        case "$line" in
+            *mailnews.oauth*invalid_grant*) (umask 077 && date -u +%Y-%m-%dT%H:%M:%SZ > "$marker") ;;
+        esac
+    done
+}

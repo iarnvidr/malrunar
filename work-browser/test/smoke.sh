@@ -42,7 +42,7 @@ outside="$(grep -v '^opt/malrunar/work-browser\(/\|$\)' "$work/files.txt" \
 if grep -Ei 'firefox|policies\.json|distribution|mozilla\.cfg|autoconfig|\.xpi$|omni\.ja|(^|/)user\.js$|(^|/)prefs\.js$' "$work/files.txt" | grep -v 'opt/malrunar/work-browser/share/.*\.example$' | grep -v 'malrunar-work-browser' ; then
     fail 'the component ships Firefox, policies, extensions or preferences; it must run the unmodified Firefox of desktop-base'
 fi
-for f in bin/malrunar-work-browser bin/malrunar-work-browser-open; do
+for f in bin/malrunar-work-browser bin/malrunar-work-browser-open bin/malrunar-work-browser-prepare bin/malrunar-work-browser-recycle; do
     test -x "$work/out/$f" || fail "$f is missing or not executable"
 done
 for f in README.md LICENSE lib/common.sh share/user.js.example share/policies.json.example share/Dockerfile.example; do

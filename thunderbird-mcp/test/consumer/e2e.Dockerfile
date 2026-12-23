@@ -9,7 +9,7 @@ FROM ${THUNDERBIRD_IMAGE} AS thunderbird
 FROM ${NODE_IMAGE} AS node
 FROM ${MCP_IMAGE} AS mcp
 
-FROM ${BASE}
+FROM ${BASE} AS e2e
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 ARG APT_SNAPSHOT
 COPY --link --from=thunderbird / /
@@ -29,3 +29,8 @@ RUN if getent passwd 1000 >/dev/null; then userdel -r "$(getent passwd 1000 | cu
       rm -rf /var/lib/apt/lists/*; \
     fi
 RUN python3 /opt/malrunar/thunderbird/consumer/customize.py policies /opt/malrunar/thunderbird-mcp/share/policies-extension.json.example
+
+# The same with the consumer patchset applied to this image's copy of the component.
+FROM e2e AS patched
+RUN MALRUNAR_THUNDERBIRD_MCP_POLICY_FILE=/opt/malrunar/thunderbird-mcp/consumer/policies.example.json \
+    python3 /opt/malrunar/thunderbird-mcp/consumer/apply.py

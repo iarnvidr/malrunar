@@ -32,9 +32,10 @@ cid=""
 bare="malrunar-test/thunderbird-mcp-bare:$$"
 withnode="malrunar-test/thunderbird-mcp-node:$$"
 e2e="malrunar-test/thunderbird-mcp-e2e:$$"
+patched="malrunar-test/thunderbird-mcp-patched:$$"
 cleanup() {
     [ -z "$cid" ] || docker rm -f "$cid" >/dev/null 2>&1 || true
-    docker rmi -f "$e2e" "$withnode" "$bare" >/dev/null 2>&1 || true
+    docker rmi -f "$patched" "$e2e" "$withnode" "$bare" >/dev/null 2>&1 || true
     rm -rf "$work"
 }
 trap cleanup EXIT
@@ -51,7 +52,9 @@ outside="$(grep -v '^opt/malrunar/thunderbird-mcp\(/\|$\)' "$work/files.txt" \
     | grep -v '^opt/$\|^opt/malrunar/$\|^\.dockerenv$\|^dev/\|^etc/hostname$\|^etc/hosts$\|^etc/mtab$\|^etc/resolv.conf$\|^proc/\|^sys/\|^dev$\|^etc/$\|^proc$\|^sys$' || true)"
 [ -z "$outside" ] || fail "files outside /opt/malrunar/thunderbird-mcp: $outside"
 for f in mcp-bridge.cjs package.json thunderbird-mcp.xpi UPSTREAM-LICENSE LICENSE SOURCE.txt README.md bin/malrunar-thunderbird-mcp \
-         share/policies-extension.json.example share/mcp-client.json.example; do
+         share/policies-extension.json.example share/mcp-client.json.example \
+         consumer/apply.py consumer/mail_fields.py consumer/mail-fields.js consumer/policies.example.json \
+         consumer/patches/console-send-token.patch consumer/patches/attachment-sensitive-roots.patch; do
     test -s "$work/out/$f" || fail "$f is missing"
 done
 if grep -Eiq 'supervisor|/thunderbird/|omni\.ja|(^|/)node$|node_modules' "$work/files.txt"; then fail 'the component ships a supervisord fragment, Thunderbird or node'; fi
@@ -103,7 +106,7 @@ run --user 1000:1000 -e HOME=/tmp -e PATH=/opt/malrunar/node/bin:/usr/bin:/bin -
 ' || fail 'the bridge does not work with the node component'
 
 echo '== end to end: the real add-on in a running Thunderbird, driven through the bridge'
-docker build --quiet --tag "$e2e" \
+docker build --quiet --target e2e --tag "$e2e" \
     --build-arg "BASE=$desktop_base" --build-arg "THUNDERBIRD_IMAGE=$thunderbird_image" --build-arg "NODE_IMAGE=$node_image" \
     --build-arg "MCP_IMAGE=$image" --build-arg "APT_SNAPSHOT=$apt_snapshot" -f "$here/consumer/e2e.Dockerfile" "$here/consumer" >/dev/null
 cp "$here/bridge-e2e.cjs" "$work/"
@@ -127,5 +130,12 @@ setpriv --reuid=1000 --regid=1000 --init-groups env HOME=/home/tester PATH="$PAT
 E2E
 chmod 755 "$work/e2e.sh"
 run --shm-size 512m -v "$work:/work:ro" "$e2e" /work/e2e.sh || fail 'end-to-end test'
+
+echo '== consumer patchset: every hunk and anchor matches the real add-on, and the patched add-on serves in Thunderbird'
+docker build --quiet --target patched --tag "$patched" \
+    --build-arg "BASE=$desktop_base" --build-arg "THUNDERBIRD_IMAGE=$thunderbird_image" --build-arg "NODE_IMAGE=$node_image" \
+    --build-arg "MCP_IMAGE=$image" --build-arg "APT_SNAPSHOT=$apt_snapshot" -f "$here/consumer/e2e.Dockerfile" "$here/consumer" >/dev/null \
+    || fail 'consumer/apply.py does not apply to the packed add-on'
+run --shm-size 512m -e EXPECT_PATCHED=1 -v "$work:/work:ro" "$patched" /work/e2e.sh || fail 'end-to-end test of the patched add-on'
 
 echo 'thunderbird-mcp smoke passed'

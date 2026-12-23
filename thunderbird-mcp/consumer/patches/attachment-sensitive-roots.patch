@@ -1,0 +1,98 @@
+diff --git a/extension/mcp_server/api.js b/extension/mcp_server/api.js
+index e705d23..04a19bf 100644
+--- a/extension/mcp_server/api.js
++++ b/extension/mcp_server/api.js
+@@ -969,6 +969,13 @@ const SENSITIVE_ATTACHMENT_PATTERNS = [
+   /\/\.(?:thunderbird|icedove)(\/|$)/,
+   /\/library\/thunderbird(\/|$)/,
+   /\/appdata\/roaming\/thunderbird(\/|$)/,
++  // BEGIN MALRUNAR SENSITIVE ROOTS
++  // XDG-style profile roots and the MCP connection directory, which holds the
++  // bearer token. The profile actually in use is also blocked by path below,
++  // wherever it lives.
++  /\/\.config\/thunderbird(\/|$)/,
++  /^\/tmp\/thunderbird-mcp(\/|$)/,
++  // END MALRUNAR SENSITIVE ROOTS
+ ];
+ 
+ /**
+@@ -977,9 +985,26 @@ const SENSITIVE_ATTACHMENT_PATTERNS = [
+  * Path is normalized (backslashes → forward slashes, lower-cased) before
+  * matching so the same pattern set works on POSIX and Windows.
+  */
++// BEGIN MALRUNAR SENSITIVE ROOTS
++function sensitiveRuntimeRoots() {
++  const roots = [];
++  for (const key of ["ProfD", "TmpD"]) {
++    try {
++      const dir = Services.dirsvc.get(key, Ci.nsIFile);
++      if (key === "TmpD") dir.append("thunderbird-mcp");
++      roots.push(dir.path.replace(/\\/g, "/").toLowerCase().replace(/\/+$/, ""));
++    } catch {
++      // Directory service unavailable: the static patterns still apply.
++    }
++  }
++  return roots.filter(Boolean);
++}
++// END MALRUNAR SENSITIVE ROOTS
++
+ function isSensitiveFilePath(attachmentPath) {
+   if (typeof attachmentPath !== "string" || !attachmentPath) return false;
+   const normalized = attachmentPath.replace(/\\/g, "/").toLowerCase();
++  if (sensitiveRuntimeRoots().some(root => normalized === root || normalized.startsWith(root + "/"))) return true;
+   return SENSITIVE_ATTACHMENT_PATTERNS.some(re => re.test(normalized));
+ }
+ // END SENSITIVE ATTACHMENT PATH HELPERS
+diff --git a/mcp-bridge.cjs b/mcp-bridge.cjs
+index 6404f97..b8db72c 100755
+--- a/mcp-bridge.cjs
++++ b/mcp-bridge.cjs
+@@ -553,11 +553,29 @@ const SENSITIVE_ATTACHMENT_PATTERNS = [
+   /\/\.(?:thunderbird|icedove)(\/|$)/,
+   /\/library\/thunderbird(\/|$)/,
+   /\/appdata\/roaming\/thunderbird(\/|$)/,
++  // BEGIN MALRUNAR SENSITIVE ROOTS
++  // XDG-style profile roots and the MCP connection directory, which holds the
++  // bearer token. The profile actually in use is also blocked by path below,
++  // wherever it lives.
++  /\/\.config\/thunderbird(\/|$)/,
++  /^\/tmp\/thunderbird-mcp(\/|$)/,
++  // END MALRUNAR SENSITIVE ROOTS
+ ];
+ 
++// BEGIN MALRUNAR SENSITIVE ROOTS
++// The profile Thunderbird runs on (MALRUNAR_THUNDERBIRD_PROFILE_DIR, when this process has it) and the MCP
++// connection directory under this process's temp dir.
++function sensitiveRuntimeRoots() {
++  const roots = [path.join(os.tmpdir(), 'thunderbird-mcp')];
++  if (process.env.MALRUNAR_THUNDERBIRD_PROFILE_DIR) roots.push(path.resolve(process.env.MALRUNAR_THUNDERBIRD_PROFILE_DIR));
++  return roots.map(root => root.replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '')).filter(Boolean);
++}
++// END MALRUNAR SENSITIVE ROOTS
++
+ function isSensitiveFilePath(attachmentPath) {
+   if (typeof attachmentPath !== 'string' || !attachmentPath) return false;
+   const normalized = attachmentPath.replace(/\\/g, '/').toLowerCase();
++  if (sensitiveRuntimeRoots().some(root => normalized === root || normalized.startsWith(root + '/'))) return true;
+   return SENSITIVE_ATTACHMENT_PATTERNS.some(re => re.test(normalized));
+ }
+ 
+@@ -667,5 +687,18 @@ async function inspectAttachmentPath(filePath) {
+     throw attachmentError('lstat', filePath, e);
+   }
+   validateAttachmentStat(filePath, stat);
++  // BEGIN MALRUNAR SENSITIVE ROOTS
++  // lstat only refuses a symlinked final component; a symlinked parent
++  // directory (/tmp/x -> the profile) would still pass the lexical checks.
++  let realPath;
++  try {
++    realPath = await fs.promises.realpath(filePath);
++  } catch (e) {
++    throw attachmentError('realpath', filePath, e);
++  }
++  if (isSensitiveFilePath(realPath)) {
++    throw new Error(`Sensitive attachment path blocked: ${filePath}`);
++  }
++  // END MALRUNAR SENSITIVE ROOTS
+   return { filePath, stat };
+ }
