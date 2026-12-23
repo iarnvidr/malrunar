@@ -206,6 +206,22 @@ class RelayTests(RelayCase):
                 self.assertFalse(relay.ensure_started({"echo": python(ECHO)}))
             self.assertIn(named, "".join(call.args[0] for call in stderr.write.call_args_list))
 
+    def test_ensure_started_survives_no_thread_and_a_badly_typed_table_and_frees_the_port(self):
+        free = socket.socket()
+        free.bind(("127.0.0.1", 0))
+        port = free.getsockname()[1]
+        free.close()
+        environment = {"MALRUNAR_DEVOPS_TOKEN_FILE": self.token_file, "MALRUNAR_DEVOPS_RELAY_PORT": str(port)}
+        with patch.object(relay, "_server", None), patch.dict(os.environ, environment, clear=True), \
+                patch("sys.stderr"):
+            self.assertFalse(relay.ensure_started({1: python(ECHO)}))
+            with patch.object(relay.threading, "Thread", side_effect=RuntimeError("can't start new thread")):
+                self.assertFalse(relay.ensure_started({"echo": python(ECHO)}))
+            self.assertIsNone(relay._server)
+        with socket.socket() as again:  # the listener that could not be served was closed
+            again.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            again.bind(("127.0.0.1", port))
+
 
 class ClientTests(RelayCase):
     def run_client(self, stdin, *args, **env):

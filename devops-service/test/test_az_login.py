@@ -297,6 +297,24 @@ class SettingsTests(unittest.TestCase):
                     self.assertFalse(az_login.ensure_started(tenant))
                 self.assertIn(named, "".join(call.args[0] for call in stderr.write.call_args_list))
 
+    def test_ensure_started_survives_no_thread_and_a_bad_scopes_table_and_frees_the_port(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(az_login, "_server", None), \
+                patch("sys.stderr"):
+            free = socket.socket()
+            free.bind(("127.0.0.1", 0))
+            port = free.getsockname()[1]
+            free.close()
+            environment = {"MALRUNAR_DEVOPS_TOKEN_FILE": token_file(directory),
+                           "MALRUNAR_DEVOPS_AZ_LOGIN_PORT": str(port)}
+            with patch.dict(os.environ, environment, clear=True):
+                self.assertFalse(az_login.ensure_started(TENANT, scopes=["not a table"]))
+                with patch.object(az_login.threading, "Thread", side_effect=RuntimeError("can't start new thread")):
+                    self.assertFalse(az_login.ensure_started(TENANT))
+            self.assertIsNone(az_login._server)
+            with socket.socket() as again:  # the listener that could not be served was closed
+                again.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                again.bind(("127.0.0.1", port))
+
 
 if __name__ == "__main__":
     unittest.main()

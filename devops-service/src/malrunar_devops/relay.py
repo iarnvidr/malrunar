@@ -240,15 +240,18 @@ def ensure_started(programs, default=None):
         if _server is not None:
             return True
         token_file = os.environ.get("MALRUNAR_DEVOPS_TOKEN_FILE")
+        server = None
         try:
             if not token_file:
                 raise ValueError("MALRUNAR_DEVOPS_TOKEN_FILE is not set")
             port = _number("MALRUNAR_DEVOPS_RELAY_PORT", DEFAULT_PORT, 1, 65535)
             limit = _number("MALRUNAR_DEVOPS_RELAY_MAX_CONNECTIONS", DEFAULT_MAX_CONNECTIONS, 1, 256)
             greeting = os.environ.get("MALRUNAR_DEVOPS_RELAY_GREETING") or DEFAULT_GREETING
-            _server = Relay((HOST, port), programs, token_file, default=default, greeting=greeting, limit=limit)
-            threading.Thread(target=_server.serve_forever, daemon=True).start()
-        except (OSError, ValueError) as problem:
+            server = Relay((HOST, port), programs, token_file, default=default, greeting=greeting, limit=limit)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            _server = server
+        except Exception as problem:  # no thread left, a badly typed table: the DevOps service goes on
             print(f"relay: not started: {problem}", file=sys.stderr)
-            _server = None
+            if server is not None:
+                server.server_close()
         return _server is not None

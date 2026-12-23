@@ -325,6 +325,7 @@ def ensure_started(tenant, resource=DEVOPS_RESOURCE, scopes=None):
         if _server is not None:
             return True
         token_file = os.environ.get("MALRUNAR_DEVOPS_TOKEN_FILE")
+        server = None
         try:
             if not token_file:
                 raise ValueError("MALRUNAR_DEVOPS_TOKEN_FILE is not set")
@@ -338,10 +339,12 @@ def ensure_started(tenant, resource=DEVOPS_RESOURCE, scopes=None):
                 raise ValueError("MALRUNAR_DEVOPS_AZ_LOGIN_PORT must be a port number") from None
             probes = {name: TokenProbe(tenant, resource=audience)
                       for name, audience in (TOKEN_SCOPES if scopes is None else scopes).items()}
-            _server = make_server(Login(tenant), token_file, port=port,
-                                  token_probe=TokenProbe(tenant, resource=resource), scope_probes=probes)
-            threading.Thread(target=_server.serve_forever, daemon=True).start()
-        except (OSError, ValueError) as problem:
+            server = make_server(Login(tenant), token_file, port=port,
+                                 token_probe=TokenProbe(tenant, resource=resource), scope_probes=probes)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            _server = server
+        except Exception as problem:  # no thread left, a badly typed scopes table: the DevOps service goes on
             print(f"az-login: not started: {problem}", file=sys.stderr)
-            _server = None
+            if server is not None:
+                server.server_close()
         return _server is not None
