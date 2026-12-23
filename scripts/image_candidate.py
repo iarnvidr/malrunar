@@ -79,6 +79,12 @@ def open_github_request(request, timeout):
                 time.sleep(GITHUB_API_RETRY_DELAYS[attempt])
                 continue
             raise ValueError(f"GitHub request returned HTTP {exc.code} for {failed.netloc}{failed.path}") from exc
+        except ConnectionResetError:
+            # The connection was reset or closed with no response at all (http.client.RemoteDisconnected).
+            # The request is a read-only GET and a downloaded artifact is still checked against its digest.
+            if attempt == len(GITHUB_API_RETRY_DELAYS):
+                raise
+            time.sleep(GITHUB_API_RETRY_DELAYS[attempt])
 
 
 def sha(data: bytes) -> str:
