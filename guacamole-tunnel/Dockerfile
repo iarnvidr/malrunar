@@ -19,8 +19,10 @@ RUN --mount=type=bind,source=scripts,target=/scripts \
     malrunar_snapshot_enable; \
     malrunar_retry malrunar_apt install -y --no-install-recommends python3 python3-aiohttp python3-yarl; \
     malrunar_snapshot_disable
-COPY guacamole_tunnel.py forward_auth.py /opt/malrunar/guacamole-tunnel/
-RUN python3 -I -m py_compile /opt/malrunar/guacamole-tunnel/guacamole_tunnel.py /opt/malrunar/guacamole-tunnel/forward_auth.py; \
+# desktop_check.py and seed-connection.sh are helpers you run or copy out yourself (README.md); the service uses neither.
+COPY guacamole_tunnel.py forward_auth.py desktop_check.py seed-connection.sh /opt/malrunar/guacamole-tunnel/
+RUN python3 -I -m py_compile /opt/malrunar/guacamole-tunnel/guacamole_tunnel.py /opt/malrunar/guacamole-tunnel/forward_auth.py /opt/malrunar/guacamole-tunnel/desktop_check.py; \
+    test -x /opt/malrunar/guacamole-tunnel/seed-connection.sh; \
     rm -rf /opt/malrunar/guacamole-tunnel/__pycache__
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 MALRUNAR_GUAC_TUNNEL_BIND=0.0.0.0
 USER 65534:65534

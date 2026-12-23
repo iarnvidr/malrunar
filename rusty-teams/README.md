@@ -140,7 +140,7 @@ In `MALRUNAR_RUSTY_TEAMS_DATA_DIR` (keep it on a persistent volume, owned by the
 | `rusty-teams-<engine>/` | The managed browser's profile, with the Teams sign-in |
 | `cache.sqlite3` | The mirror's cache: chat list, teams and channels, recent messages, the calendar. Same schema as the app's own database. No tokens in it |
 | `history.sqlite3` | The history backfill: the chat service's answers for every conversation's whole history, read backwards a page at a time, plus the progress of each conversation. Separate from the cache so that copying the cache for the snapshot never reads it. It holds your messages: treat it like the profile |
-| `snapshot/` | `home.sqlite3.br` (the body of `GET /bridge/snapshot`) and `meta.json` (its description), written atomically. A web server can serve both while the backend is not running |
+| `snapshot/` | `home.sqlite3.br` (the body of `GET /bridge/snapshot`) and `meta.json` (its description), written atomically. Another server can serve both while the backend is not running, if it sends the `etag` of `meta.json` as the snapshot's `ETag`, in quotes: the page does not use a download whose `ETag` differs from the description, and a plain static file server makes up its own (`console-apps` sends the right one) |
 
 The mirror is a read-only headless sync of the account the profile is signed in to. It reads the newest
 messages of the `MIRROR_CHATS` most recent chats every few minutes and on every real-time push (it opens one
@@ -148,6 +148,19 @@ more real-time socket, registered inactive, so it never claims presence), and a 
 every other chat and channel back to the start (or `MIRROR_HISTORY_DAYS`). It backs off on throttling. The
 page loads the snapshot instead of syncing from scratch, and still shows it (read-only) when the sign-in has
 lapsed or the browser is gone.
+
+The server's snapshot decides what the page starts from. On every load the page asks for `snapshot/meta`,
+whatever the age of its saved copy. It keeps the saved copy when the `etag` is the one it was made from, or
+when the server's `syncedAt` is older than that; otherwise it downloads the snapshot and merges it into the
+saved database. The version is stored with the database in one IndexedDB transaction, and a download whose
+`ETag` differs from the description is retried once and then left unused. When the backend does not answer,
+the page starts from its saved copy.
+
+## Calls in the page
+
+The web platform has one window, so the pre-join screen, the call and its end screen are drawn in the page
+in place of the chat view; cancelling or leaving returns to it. Native builds keep their separate windows.
+This repository's tests do not cover calls in the page.
 
 ## What is not implemented yet, and what was not verified
 
@@ -178,8 +191,9 @@ being split off, so read it as the open list, not as a guarantee):
 `Dockerfile`, with every input pinned in `pins.env`:
 
 - upstream is fetched by commit id and asserted; the patches of `patches/` (`git diff --binary` of the port
-  against that commit, split into four files by area: manifests and docs, the libraries that gain a
-  WebAssembly build, the browser app and shell, the backend; the port's own `.github/` and build output are not
+  against that commit, split by area into manifests and docs, the libraries that gain a WebAssembly build,
+  the browser app and shell, and the backend, followed by two smaller changes on top, calls in the single
+  window and the server's snapshot version at start; the port's own `.github/` and build output are not
   part of them, and neither is `crates/web-app/dev/fixture.sqlite3`, a binary test database of the port's
   development scripts that no build step reads) are applied in file name order with `git apply`,
   and the resulting git tree must equal `RUSTY_TEAMS_PORT_TREE`, so a patch that no longer applies or changes
@@ -197,6 +211,12 @@ being split off, so read it as the open list, not as a guarantee):
 
 To change the port, regenerate the patches against the pinned commit, update `RUSTY_TEAMS_PORT_TREE` (the
 build prints the tree it got) and bump `VERSION`.
+
+## Upgrading from `0.10.1-web.2`
+
+- The page asks the backend for the snapshot version on every load (before: only when its saved copy was over
+  seven days old). A copy saved by the older page is reconciled with one download on the first load.
+- A meeting opens inside the page instead of a second window.
 
 ## Upgrading from `0.10.1-web.1`
 

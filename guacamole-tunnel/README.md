@@ -137,7 +137,7 @@ services:
   guacd:                              # ghcr.io/iarnvidr/guacd, unchanged and independent
     image: ghcr.io/iarnvidr/guacd:1.6.0
   guacamole-tunnel:
-    image: ghcr.io/iarnvidr/guacamole-tunnel:0.1.0
+    image: ghcr.io/iarnvidr/guacamole-tunnel:0.2.0
     environment:
       MALRUNAR_GUAC_TUNNEL_UPSTREAM: http://guacamole:8080/guacamole
       MALRUNAR_GUAC_TUNNEL_IDENTITY_HEADER: X-Trusted-User
@@ -146,10 +146,74 @@ services:
 
 Without this service everything works as before, just with one viewer per desktop at a time.
 
+## Helpers
+
+Two tools for the same Guacamole setup ship in the image. The service uses neither of them.
+
+### Desktop check
+
+`desktop_check.py` opens one connection the way a viewer does and succeeds when a desktop picture arrives
+through the websocket tunnel: a deploy check that covers the proxy, the Guacamole web application, `guacd`
+and the desktop. With `--shared` it opens two viewers and requires both to stay connected, which checks this
+service. It deletes its token afterwards and prints neither the token, the password nor a URL.
+
+```sh
+docker run --rm --network your-network \
+  -e MALRUNAR_GUAC_TUNNEL_CHECK_URL=https://desktop.example.com/guacamole \
+  -e MALRUNAR_GUAC_TUNNEL_CHECK_CONNECTION_ID=1 \
+  -e MALRUNAR_GUAC_TUNNEL_CHECK_USER=probe \
+  -e MALRUNAR_GUAC_TUNNEL_CHECK_PASSWORD_FILE=/run/secrets/probe_password \
+  -v /path/to/probe_password:/run/secrets/probe_password:ro \
+  --entrypoint python3 ghcr.io/iarnvidr/guacamole-tunnel:0.2.0 -I /opt/malrunar/guacamole-tunnel/desktop_check.py --shared
+```
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MALRUNAR_GUAC_TUNNEL_CHECK_URL` | required | Guacamole as a viewer reaches it, with its context path. Point it at your proxy to include this service |
+| `MALRUNAR_GUAC_TUNNEL_CHECK_CONNECTION_ID` | required | Identifier of the connection to open |
+| `MALRUNAR_GUAC_TUNNEL_CHECK_USER`, `..._CHECK_PASSWORD_FILE` | unset | HTTP basic authentication for the proxy in front; set together. The password file must be readable by uid 65534 |
+| `MALRUNAR_GUAC_TUNNEL_CHECK_TIMEOUT_SECONDS` | `40` | Time for the first picture |
+| `MALRUNAR_GUAC_TUNNEL_DATA_SOURCE` | `postgresql` | The same setting as the service's |
+
+Exit status 0: passed; 1: failed; 2: unknown argument; 78: a missing or invalid setting.
+
+### Connection seed
+
+`seed-connection.sh` creates one RDP connection in a Guacamole PostgreSQL database and gives one user, the
+name your authenticating proxy sends, permission to open it. It needs `psql`, so it runs where the database
+is, not in this image. As part of the first initialisation of the `postgres` image, after the schema that
+`guacamole/guacamole`'s `initdb.sh --postgresql` prints:
+
+```dockerfile
+FROM postgres:17-alpine
+COPY schema.sql /docker-entrypoint-initdb.d/001-schema.sql
+COPY --from=ghcr.io/iarnvidr/guacamole-tunnel:0.2.0 /opt/malrunar/guacamole-tunnel/seed-connection.sh \
+     /docker-entrypoint-initdb.d/900-seed-connection.sh
+```
+
+It can be run again by hand to apply changed settings. When the user does not exist yet, the schema's
+`guacadmin` account is renamed to it (keeping its administrator rights); otherwise a plain account is
+created. **An account among the two that still has the schema's default password gets a random one**, so
+that `guacadmin` / `guacadmin` cannot be used to log in. An existing password that was changed is left alone.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MALRUNAR_GUAC_SEED_USER` | required | Guacamole user name, as the proxy sends it |
+| `MALRUNAR_GUAC_SEED_RDP_HOST` | required | Desktop to connect to, as `guacd` reaches it |
+| `MALRUNAR_GUAC_SEED_RDP_USER` | required | RDP user name |
+| `MALRUNAR_GUAC_SEED_RDP_PASSWORD_FILE` | required | File with the RDP password. It is stored in the database, as Guacamole requires |
+| `MALRUNAR_GUAC_SEED_RDP_PORT` | `3389` | RDP port |
+| `MALRUNAR_GUAC_SEED_CONNECTION_NAME` | `Desktop` | Name of the connection; a changed name makes another connection |
+| `MALRUNAR_GUAC_SEED_SECURITY` | `any` | Guacamole's `security` parameter |
+| `MALRUNAR_GUAC_SEED_IGNORE_CERT` | `false` | `true` accepts any RDP server certificate; an `xrdp` with its self-signed certificate needs it |
+| `MALRUNAR_GUAC_SEED_RESIZE_METHOD` | `reconnect` | `reconnect` gives a matching framebuffer after a browser resize, also with servers whose display update is unreliable |
+| `MALRUNAR_GUAC_SEED_COLOR_DEPTH` | `24` | Must match a session started by other means, if it is to be rejoined |
+
 ## Contents
 
 - `/opt/malrunar/guacamole-tunnel/guacamole_tunnel.py`, the service (Python 3 with the distro's `aiohttp`), and `forward_auth.py` next to it (the shared, dependency-free identity module, vendored from `tools/identity`).
 
-Tests: `test/test_tunnel.py` (unit tests against a fake Guacamole, run inside the image by the smoke
+Tests: `test/test_desktop_check.py` (the check against a fake Guacamole), `test/seed.sh` (the seed against
+PostgreSQL with the upstream schema, run by the smoke test), `test/test_tunnel.py` (unit tests against a fake Guacamole, run inside the image by the smoke
 test and in pull request CI), `test/e2e_in_container.py` and `test/smoke.sh` (the real process, bounded containers).
 Run them with `scripts/build.sh guacamole-tunnel --load && scripts/smoke.sh guacamole-tunnel`.
