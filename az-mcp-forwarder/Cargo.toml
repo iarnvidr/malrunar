@@ -1,0 +1,32 @@
+[package]
+name = "az-mcp-forwarder"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "Apache-2.0"
+publish = false
+description = "A stdio MCP server that forwards tool listings and calls to a remote HTTPS MCP endpoint, signed with Azure CLI access tokens."
+
+[[bin]]
+name = "az-mcp-forwarder"
+path = "src/main.rs"
+
+[[test]]
+name = "stdio"
+path = "test/stdio.rs"
+
+[dependencies]
+rmcp = { version = "=3.14.0", default-features = false, features = ["server", "transport-io"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "time", "process", "sync"] }
+# TLS is rustls with the bundled web PKI roots (ring), so the musl build stays one static file and needs no system certificates.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots"] }
+base64 = "0.22"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

@@ -42,6 +42,7 @@ BUILD_GROUPS = (
     ("office-convert",),
     ("console-apps",),
     ("mcp-gateway",),
+    ("az-mcp-forwarder",),
     ("call-guest-tools",),
     ("node", "teams-call"),
     ("devops-service",),
