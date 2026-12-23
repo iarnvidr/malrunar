@@ -86,5 +86,5 @@ jobs:
             echo "Source hash: \`h-$hash\`"
             echo "Signed nightly: \`$nightly\`"
             echo "Immutable digest: \`$image@$digest\`"
-            echo 'No private Home/RK or dev-container deployment was performed.'
+            echo 'No private or dev-container deployment was performed.'
           } >> "$GITHUB_STEP_SUMMARY"
