@@ -1,4 +1,5 @@
-# Self-contained opt-in service foundation; no consumer policy, login or topic index.
+# Self-contained opt-in service foundation; no consumer policy, sign-in state or topic index. The sign-in
+# endpoint and the stdio relay in src/ start only when a consumer's adapter calls them.
 # Do not COPY its venv or native libraries into a different distribution/Python ABI.
 ARG UBUNTU_IMAGE
 ARG NODE_IMAGE
