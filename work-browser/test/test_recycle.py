@@ -2,6 +2,7 @@
 import importlib.machinery
 import importlib.util
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -63,7 +64,7 @@ class RecycleTests(unittest.TestCase):
             recycle.settings({})
         config = recycle.settings({"MALRUNAR_WORK_BROWSER_RECYCLE_IDLE_COMMAND": "true"})
         self.assertEqual((config["limit"], config["viewer_port"], config["prefix"]), (3072, None, "/opt/malrunar/firefox/"))
-        result = subprocess.run(["python3", str(SCRIPT)], env={"PATH": "/usr/bin:/bin"}, capture_output=True, timeout=20)
+        result = subprocess.run([sys.executable, str(SCRIPT)], env={"PATH": "/usr/bin:/bin"}, capture_output=True, timeout=20)
         self.assertEqual(result.returncode, 78)
 
 

@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -254,7 +255,7 @@ class ConfigurationTests(unittest.TestCase):
 
     def test_it_does_nothing_unless_enabled(self):
         env = {key: value for key, value in os.environ.items() if not key.startswith("MALRUNAR_")}
-        result = subprocess.run(["python3", str(ROOT / "bin/malrunar-thunderbird-watchdog")], env=env, timeout=20)
+        result = subprocess.run([sys.executable, str(ROOT / "bin/malrunar-thunderbird-watchdog")], env=env, timeout=20)
         self.assertEqual(result.returncode, 0)
 
     def test_run_files_are_cleared_before_thunderbird_starts(self):
