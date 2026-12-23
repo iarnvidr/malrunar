@@ -70,6 +70,7 @@ func (m *MalrunarCi) checksOutput(ctx context.Context, source *dagger.Directory)
 		{"registry-and-planner", []string{"python3", "-m", "unittest", "discover", "-s", "scripts/test", "-v"}},
 		{"session-kit", []string{"python3", "-m", "unittest", "discover", "-s", "session-kit/test", "-v"}},
 		{"thunderbird", []string{"python3", "-I", "-m", "unittest", "discover", "-s", "thunderbird/test", "-v"}},
+		{"thunderbird-mcp", []string{"python3", "-m", "unittest", "discover", "-s", "thunderbird-mcp/test/consumer-tools", "-v"}},
 		{"devops-service", []string{"python3", "-m", "unittest", "discover", "-s", "devops-service/test", "-p", "test_*.py", "-v"}},
 		{"browser-launcher", []string{"bash", "work-browser/test/launcher-test.sh"}},
 		{"teams-common", []string{"bash", "msteams-mcp/test/unit/common.test.sh"}},
@@ -87,6 +88,11 @@ func (m *MalrunarCi) checksOutput(ctx context.Context, source *dagger.Directory)
 	node := dag.Container().From(nodeImage).
 		WithDirectory("/src", source).WithWorkdir("/src")
 	_, result, err := runCheck(ctx, "node-syntax", node, []string{"sh", "-ec", "for file in msteams-mcp/libexec/*.mjs msteams-mcp/patches/*.cjs teams-service/src/*.mjs teams-service/dev/*.mjs; do node --check \"$file\"; done"})
+	if err != nil {
+		return "", err
+	}
+	out.WriteString(result)
+	_, result, err = runCheck(ctx, "thunderbird-mcp-fields", node, []string{"sh", "-ec", "node --test thunderbird-mcp/test/consumer-tools/mail-fields.test.mjs"})
 	if err != nil {
 		return "", err
 	}
