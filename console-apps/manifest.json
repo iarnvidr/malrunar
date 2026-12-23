@@ -1,6 +1,6 @@
 {
   "component": "console-apps",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "hostInterface": 1,
   "files": [
     {
@@ -25,7 +25,7 @@
     },
     {
       "name": "rteams.py",
-      "sha256": "454f403c7f9b5a9e8b76fc7b29aa7172aebdb852c82087e43e9df9caf0104c23",
+      "sha256": "85626bab4a110b1fd90082dcf9cb6701c7ca52b9857c46d8a94a0d83d9fa6ed3",
       "hostInterface": 1
     },
     {
