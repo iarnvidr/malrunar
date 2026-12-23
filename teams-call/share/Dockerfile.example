@@ -1,0 +1,14 @@
+FROM ghcr.io/iarnvidr/desktop-base:153.5.1esr
+COPY --link --from=ghcr.io/iarnvidr/work-browser:0.1.0 / /
+COPY --link --from=ghcr.io/iarnvidr/teams-call:0.1.0 / /
+RUN apt-get update && apt-get install -y --no-install-recommends python3-aiohttp
+# Firefox reads native-messaging manifests and policies outside the component's prefix: install both in your own layer.
+RUN install -D -m 0644 /opt/malrunar/teams-call/share/malrunar_teams_call.json /usr/lib/mozilla/native-messaging-hosts/malrunar_teams_call.json \
+ && install -D -m 0644 /opt/malrunar/teams-call/share/policies.json.example /etc/firefox/policies/policies.json
+RUN useradd --create-home --uid 1000 --shell /bin/bash me
+ENV MALRUNAR_WORK_BROWSER_USER=me \
+    MALRUNAR_TEAMS_CALL_SOCKET=/run/teams-call/control.sock \
+    MALRUNAR_TEAMS_CALL_VIDEO_DIR=/run/teams-call/video
+# Not set here on purpose: MALRUNAR_TEAMS_CALL_BROWSER_BRIDGE=1 belongs in the environment of the normal browser launcher
+# only, never image-wide. The add-on is unsigned: set xpinstall.signatures.required=false with your own Firefox autoconfig
+# (this component changes no signature setting), or sign the add-on yourself.

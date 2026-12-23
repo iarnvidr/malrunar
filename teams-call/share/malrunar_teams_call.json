@@ -1,0 +1,9 @@
+{
+  "name": "malrunar_teams_call",
+  "description": "Teams call controls for the local browser",
+  "path": "/opt/malrunar/teams-call/native-host.py",
+  "type": "stdio",
+  "allowed_extensions": [
+    "teams-call-bridge@malrunar.invalid"
+  ]
+}

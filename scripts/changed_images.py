@@ -42,7 +42,7 @@ BUILD_GROUPS = (
     ("office-convert",),
     ("console-apps",),
     ("mcp-gateway",),
-    ("node",),
+    ("node", "teams-call"),
     ("devops-service",),
     ("paseo-runtime",),
     ("agent-dev-base",),

@@ -265,6 +265,13 @@ code: the image it is copied into provides Python and `aiohttp` (Apache-2.0; wit
 image of the pinned Ubuntu release with `python3`, `python3-aiohttp` and `python3-cryptography` from the apt snapshot;
 that image is never published.
 
+## teams-call
+
+`teams-call` is Apache-2.0: Python, shell and JavaScript of its own, and the add-on zipped from that JavaScript. It carries no
+third-party code; the image it is copied into provides Python, `aiohttp` (Apache-2.0) and Firefox (MPL-2.0). Build-time only:
+a pinned `python` image zips the add-on, and the tests use the `node` component and jsdom (MIT) from npm in a throwaway image
+that is never published.
+
 ## apps/desktop-wrapper (not part of any image)
 
 The macOS app is Apache-2.0 (the recipe and its own code). It is built with Tauri v2 and its crates

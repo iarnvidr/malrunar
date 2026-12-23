@@ -65,6 +65,7 @@ IMAGES = {
     "rusty-teams": None,
     "console-apps": None,
     "mcp-gateway": None,
+    "teams-call": None,
     "devops-service": None,
     "paseo-runtime": None,
     "agent-dev-base": None,
@@ -80,6 +81,7 @@ TESTED_WITH = {
     "msteams-mcp": ("desktop-base", "node", "work-browser"),
     "teams-service": ("desktop-base", "node", "msteams-mcp"),
     "rusty-teams": ("desktop-base",),
+    "teams-call": ("node",),
 }
 # Files that do not influence image content.
 EXCLUDED_DIRS = {"test", "__pycache__", "node_modules", ".git"}
