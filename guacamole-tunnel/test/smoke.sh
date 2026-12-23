@@ -41,4 +41,12 @@ run --entrypoint python3 -v "$here:/test:ro" -e MALRUNAR_GUAC_TUNNEL_CODE=/opt/m
 echo '== the service process joins a second viewer to the first one (fake upstream)'
 run --entrypoint python3 -v "$here:/test:ro" "$image" -B /test/e2e_in_container.py
 
+echo '== desktop check: a missing setting is reported by name (exit status 78)'
+status=0
+out="$(run --entrypoint python3 "$image" -I /opt/malrunar/guacamole-tunnel/desktop_check.py 2>&1)" || status=$?
+[ "$status" = 78 ] && grep -q MALRUNAR_GUAC_TUNNEL_CHECK_URL <<< "$out" || fail "desktop check without settings: exit $status: $out"
+
+echo '== connection seed against PostgreSQL with the upstream Guacamole schema'
+"$here/seed.sh" "$image"
+
 echo 'guacamole-tunnel smoke passed'
