@@ -4,8 +4,9 @@
 No consumer lock should reference a guessed digest or substitute a mutable tag.
 
 The image packages the authenticated JSON RPC engine, durable account cache primitives,
-Azure CLI/Python dependencies and the Paseo client SDK once. It contains no organization,
-tenant, provider endpoint, Azure login, topic-index loader, application policy or credentials.
+Azure CLI/Python dependencies and the Paseo client SDK once, plus an opt-in sign-in endpoint
+and stdio relay. It contains no organization, tenant, provider endpoint, Azure sign-in state,
+topic-index loader, application policy or credentials.
 Paseo itself remains a separate upstream application. Boards, linked-item and wiki transport
 are reusable modules; the consumer supplies explicit scope, policy, credential and topic hooks.
 
@@ -81,6 +82,53 @@ The default user is 10001:10001 and home is `/state`; a consumer can explicitly 
 existing UID and private state mounts. No Azure or Paseo credential is copied into the image.
 Private JavaScript bridges can resolve the packaged SDK through an explicit `node_modules`
 symlink to `/opt/malrunar/devops-service/node_modules`; the bridge remains consumer-owned.
+
+## Sign-in endpoint and stdio relay
+
+Both are for a sidecar that keeps the Azure CLI sign-in while the application that uses it runs in
+another container of the same network namespace, with no way to start processes in the sidecar.
+Neither starts by itself: the private adapter calls `ensure_started`, which never raises, returns
+whether the listener is up and prints the setting that is wrong otherwise. Both bind `127.0.0.1`
+only and use the service token in `MALRUNAR_DEVOPS_TOKEN_FILE`, read again for every request.
+
+```python
+import sys
+from malrunar_devops import az_login
+from malrunar_devops.relay import Program, ensure_started
+
+az_login.ensure_started("tenant.example.invalid")
+ensure_started({"tools": Program(lambda: ["/opt/example/tools-mcp"])}, default="tools")
+```
+
+**Sign-in endpoint** (`malrunar_devops.az_login`). `POST /az-login` starts or joins
+`az login --use-device-code` for the tenant and answers `{state, code}`; `GET /az-login` reports
+progress; `GET /az-token` answers only `ok`, `expired`, `signed_out` or `unknown` for one audience
+(Azure DevOps unless `resource=` says otherwise), and `?scope=<name>` picks another audience from
+the `scopes=` table (by default `powerbi`). `az` output, tokens and account names never leave it.
+
+**Relay** (`malrunar_devops.relay`). The adapter supplies the table of programs; a client can only
+pick a name from it, never a command line. `Program(command, setup)` takes a callable returning the
+argv and optionally one returning `(environment, working directory)`; without `setup` the child
+inherits the service's environment, so keep secrets the program should not see out of it. The
+client sends `<greeting> <token>[ <name>]` and a newline, gets `OK` or `BUSY`, and the connection
+is then the program's stdin and stdout; anything else is closed without an explanation. A
+connection lives at most 12 hours. The token crosses the loopback socket in clear text, and whoever
+can read it and reach the port can run every program in the table with the sidecar's sign-in.
+
+**Client** (`src/malrunar_devops/relay_client.py`). One self-contained standard-library file: copy
+it into the calling image and use `python3 relay_client.py [name]` as a stdio MCP server command.
+It exits 0 when the program ends, 64 on a bad name, 69 when the relay is unreachable or busy, 77
+when the token is unreadable or refused (or the name is unknown) and 78 on a missing setting.
+
+| Setting | Default | Used by |
+|---|---|---|
+| `MALRUNAR_DEVOPS_TOKEN_FILE` | required | endpoint, relay, client |
+| `MALRUNAR_DEVOPS_AZ_LOGIN_PORT` | `18393` | endpoint |
+| `MALRUNAR_DEVOPS_AZ` | the image's `az`, else `az` on `PATH` | endpoint |
+| `MALRUNAR_DEVOPS_RELAY_PORT` | `18394` | relay, client |
+| `MALRUNAR_DEVOPS_RELAY_GREETING` | `MALRUNAR-RELAY` | relay, client (must match) |
+| `MALRUNAR_DEVOPS_RELAY_MAX_CONNECTIONS` | `8` | relay; each costs two threads and the program's processes |
+| `MALRUNAR_DEVOPS_RELAY_HOST` | `127.0.0.1` | client |
 
 ## Dependencies and native boundary
 

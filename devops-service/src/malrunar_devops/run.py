@@ -2,12 +2,12 @@
 import importlib.util
 import os
 from pathlib import Path
-import stat
 import sys
 import threading
 import time
 
 from .service import Backend, create_server
+from .service_token import read_token
 
 
 def load_backend(path):
@@ -20,19 +20,6 @@ def load_backend(path):
     if not isinstance(backend, Backend):
         raise ValueError("The adapter must return a configured Backend.")
     return backend
-
-
-def read_token(path):
-    if not path or not Path(path).is_absolute():
-        raise ValueError("MALRUNAR_DEVOPS_TOKEN_FILE is required.")
-    with open(path, encoding="utf-8") as stream:
-        info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-            raise ValueError("The service token must be an owner-only regular file.")
-        token = stream.read(4097).strip()
-    if not 32 <= len(token) <= 4096:
-        raise ValueError("Invalid service token length.")
-    return token
 
 
 def main():

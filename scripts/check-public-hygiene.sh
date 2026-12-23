@@ -25,10 +25,10 @@ if git grep -nIE '\bC[A]LL_[A-Z0-9_]+|\bR[K]_[A-Z0-9_]+' -- . ':!LICENSE' ':!rus
 tracked_text() { git grep -noIE "$1" -- . ':!LICENSE' ':!*package-lock.json' ':!*go.sum' ':!*.asc' "${@:2}" || true; }
 # 1. GUIDs: only synthetic ones (at most two distinct hex digits, like 11111111-1111-... or 00000001-0000-...)
 #    and the public identifiers listed here: the Microsoft first-party applications the code talks to (Teams
-#    web client, Teams desktop client, Microsoft Graph), one random namespace constant in obs-control and,
+#    web client, Teams desktop client, Microsoft Graph, Azure DevOps), one random namespace constant in obs-control and,
 #    in rusty-teams/patches, the Teams recording bot, the Teams test-call bot and recorder resource and a
 #    public client id (constants of the upstream sources) and one synthetic test value.
-allowed_guids='5e3ce6c0-2b1f-4285-8d4b-75ee78787346|1fec8e78-bce4-4aaf-ab1b-5451cc387264|00000003-0000-0000-c000-000000000000|6f1b0d2e-5c0a-4d58-9a43-2f0e6a7c9b11|bdd75849-e0a6-4cce-8fc1-d7c0d4da43e5|cf28171e-fcfd-47e4-a1d6-79460b0b3ca0|4580fd1d-e5a3-4f56-9ad1-aab0e3bf8f76|c0ab8ce9-e9a0-42e7-b064-33d422df41f1|0b1c2d3e-aaaa-bbbb-cccc-1234567890ab'
+allowed_guids='5e3ce6c0-2b1f-4285-8d4b-75ee78787346|1fec8e78-bce4-4aaf-ab1b-5451cc387264|00000003-0000-0000-c000-000000000000|6f1b0d2e-5c0a-4d58-9a43-2f0e6a7c9b11|bdd75849-e0a6-4cce-8fc1-d7c0d4da43e5|cf28171e-fcfd-47e4-a1d6-79460b0b3ca0|4580fd1d-e5a3-4f56-9ad1-aab0e3bf8f76|c0ab8ce9-e9a0-42e7-b064-33d422df41f1|0b1c2d3e-aaaa-bbbb-cccc-1234567890ab|499b84ac-1321-427f-aa17-267ca6975798'
 guids="$(tracked_text '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}' \
     | awk -F: -v ok="$allowed_guids" 'BEGIN { split(ok, a, "|"); for (i in a) allowed[tolower(a[i])] = 1 }
         { value = tolower($3); digits = value; gsub(/-/, "", digits)
