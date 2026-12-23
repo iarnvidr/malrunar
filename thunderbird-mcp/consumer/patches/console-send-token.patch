@@ -1,0 +1,147 @@
+diff --git a/extension/mcp_server/api.js b/extension/mcp_server/api.js
+index 8f97f86..e705d23 100644
+--- a/extension/mcp_server/api.js
++++ b/extension/mcp_server/api.js
+@@ -2223,6 +2223,28 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
+ 
+             const authToken = getStableAuthTokenPref() || generateAuthToken();
+ 
++            // BEGIN MALRUNAR CONSOLE SEND TOKEN
++            // A second bearer token for a web console that sends only when its signed-in user presses Send. A request
++            // carrying it may call sendMail, replyToMessage and forwardMessage, nothing else, and those send directly.
++            // Every other caller (agents arrive through mcp-bridge.cjs with authToken) keeps the blockSkipReview review
++            // window. Whoever starts Thunderbird generates the token and passes it in the environment; it is never
++            // written to disk or to connection.json, and it is cleared from the environment once read so programs that
++            // Thunderbird starts do not inherit it.
++            const CONSOLE_SEND_TOOLS = new Set(["sendMail", "replyToMessage", "forwardMessage"]);
++            if (typeof globalThis.__tbMcpConsoleSendToken !== "string") {
++              let value = "";
++              try {
++                value = Services.env.get("MALRUNAR_THUNDERBIRD_MCP_CONSOLE_TOKEN") || "";
++                if (value) Services.env.set("MALRUNAR_THUNDERBIRD_MCP_CONSOLE_TOKEN", "");
++              } catch {
++                value = "";
++              }
++              globalThis.__tbMcpConsoleSendToken = AUTH_TOKEN_PATTERN.test(value) ? value : "";
++            }
++            const consoleSendToken = globalThis.__tbMcpConsoleSendToken !== authToken
++              ? globalThis.__tbMcpConsoleSendToken : "";
++            // END MALRUNAR CONSOLE SEND TOKEN
++
+             /**
+              * Constant-time string comparison to prevent timing side-channel attacks.
+              */
+@@ -6443,9 +6469,9 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
+              * 2. Encode non-ASCII as HTML entities - compose window has charset issues
+              *    with emojis/unicode even with <meta charset="UTF-8">
+              */
+-            function composeMail(to, subject, body, cc, bcc, isHtml, from, attachments, skipReview) {
++            function composeMail(to, subject, body, cc, bcc, isHtml, from, attachments, skipReview, consoleSend = false) {
+               try {
+-                if (skipReview && isSkipReviewBlocked()) {
++                if (skipReview && !consoleSend && isSkipReviewBlocked()) {
+                   return { error: "User preference blocks skipReview. Retry with skipReview: false (or omitted) to open the review window instead." };
+                 }
+                 const msgComposeParams = Cc["@mozilla.org/messengercompose/composeparams;1"]
+@@ -6585,10 +6611,10 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
+              * skipReview still uses direct send, so it keeps a manual quoted body
+              * and manually marks the original as replied after a successful send.
+              */
+-	            function replyToMessage(messageId, folderPath, body, replyAll, isHtml, to, cc, bcc, from, attachments, skipReview) {
++	            function replyToMessage(messageId, folderPath, body, replyAll, isHtml, to, cc, bcc, from, attachments, skipReview, consoleSend = false) {
+ 	              return new Promise((resolve) => {
+ 	                try {
+-	                  if (skipReview && isSkipReviewBlocked()) {
++	                  if (skipReview && !consoleSend && isSkipReviewBlocked()) {
+ 	                    resolve({ error: "User preference blocks skipReview. Retry with skipReview: false (or omitted) to open the review window instead." });
+ 	                    return;
+ 	                  }
+@@ -6751,10 +6777,10 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
+              * block + auto-attaches originals from MsgHdrToMimeMessage + manually
+              * marks the original as forwarded after a successful send.
+              */
+-            function forwardMessage(messageId, folderPath, to, body, isHtml, cc, bcc, from, attachments, skipReview) {
++            function forwardMessage(messageId, folderPath, to, body, isHtml, cc, bcc, from, attachments, skipReview, consoleSend = false) {
+               return new Promise((resolve) => {
+                 try {
+-                  if (skipReview && isSkipReviewBlocked()) {
++                  if (skipReview && !consoleSend && isSkipReviewBlocked()) {
+                     resolve({ error: "User preference blocks skipReview. Retry with skipReview: false (or omitted) to open the review window instead." });
+                     return;
+                   }
+@@ -8230,7 +8256,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
+               return args;
+             }
+ 
+-            async function callTool(name, args) {
++            async function callTool(name, args, consoleSend = false) {
+               switch (name) {
+                 case "listAccounts":
+                   return listAccounts();
+@@ -8271,13 +8297,13 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
+                 case "updateTask":
+                   return await updateTask(args.taskId, args.calendarId, args.title, args.dueDate, args.description, args.completed, args.percentComplete, args.priority);
+                 case "sendMail":
+-                  return await composeMail(args.to, args.subject, args.body, args.cc, args.bcc, args.isHtml, args.from, args.attachments, args.skipReview);
++                  return await composeMail(args.to, args.subject, args.body, args.cc, args.bcc, args.isHtml, args.from, args.attachments, consoleSend || args.skipReview, consoleSend);
+                 case "saveDraft":
+                   return await saveDraft(args.to, args.subject, args.body, args.cc, args.bcc, args.isHtml, args.from, args.attachments);
+                 case "replyToMessage":
+-                  return await replyToMessage(args.messageId, args.folderPath, args.body, args.replyAll, args.isHtml, args.to, args.cc, args.bcc, args.from, args.attachments, args.skipReview);
++                  return await replyToMessage(args.messageId, args.folderPath, args.body, args.replyAll, args.isHtml, args.to, args.cc, args.bcc, args.from, args.attachments, consoleSend || args.skipReview, consoleSend);
+                 case "forwardMessage":
+-                  return await forwardMessage(args.messageId, args.folderPath, args.to, args.body, args.isHtml, args.cc, args.bcc, args.from, args.attachments, args.skipReview);
++                  return await forwardMessage(args.messageId, args.folderPath, args.to, args.body, args.isHtml, args.cc, args.bcc, args.from, args.attachments, consoleSend || args.skipReview, consoleSend);
+                 case "getRecentMessages":
+                   return getRecentMessages(args.folderPath, args.daysBack, args.maxResults, args.offset, args.unreadOnly, args.flaggedOnly, args.includeSubfolders);
+                 case "displayMessage":
+@@ -8330,7 +8356,11 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
+               } catch {
+                 // getHeader throws if header is missing in httpd.sys.mjs
+               }
+-              if (!timingSafeEqual(reqToken, `Bearer ${authToken}`)) {
++              // BEGIN MALRUNAR CONSOLE SEND TOKEN
++              const isConsoleRequest = consoleSendToken !== "" &&
++                timingSafeEqual(reqToken, `Bearer ${consoleSendToken}`);
++              // END MALRUNAR CONSOLE SEND TOKEN
++              if (!isConsoleRequest && !timingSafeEqual(reqToken, `Bearer ${authToken}`)) {
+                 res.setStatusLine("1.1", 403, "Forbidden");
+                 res.setHeader("Content-Type", "application/json; charset=utf-8", false);
+                 res.write(JSON.stringify({
+@@ -8403,6 +8433,20 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
+ 
+               const { id, method, params } = message;
+ 
++              // BEGIN MALRUNAR CONSOLE SEND TOKEN
++              if (isConsoleRequest && !(method === "tools/call" && CONSOLE_SEND_TOOLS.has(params?.name))) {
++                res.setStatusLine("1.1", 403, "Forbidden");
++                res.setHeader("Content-Type", "application/json; charset=utf-8", false);
++                res.write(JSON.stringify({
++                  jsonrpc: "2.0",
++                  id: id ?? null,
++                  error: { code: -32600, message: "The console token may only call sendMail, replyToMessage and forwardMessage" }
++                }));
++                res.finish();
++                return;
++              }
++              // END MALRUNAR CONSOLE SEND TOKEN
++
+               // Streamable HTTP notifications are accepted without a JSON-RPC body.
+               // BEGIN MCP NOTIFICATION HTTP RESPONSE
+               if (typeof method === "string" && method.startsWith("notifications/")) {
+@@ -8466,8 +8510,14 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
+                         if (validationErrors.length > 0) {
+                           throw new Error(`Invalid parameters for '${params.name}': ${validationErrors.join("; ")}`);
+                         }
++                        // BEGIN MALRUNAR CONSOLE SEND TOKEN
++                        if (isConsoleRequest && Array.isArray(toolArgs.attachments) &&
++                            toolArgs.attachments.some(entry => !entry || typeof entry !== "object")) {
++                          throw new Error("The console token may only attach inline files ({name, contentType, base64})");
++                        }
++                        // END MALRUNAR CONSOLE SEND TOKEN
+                         result = {
+-                          content: buildToolResultContent(await callTool(params.name, toolArgs))
++                          content: buildToolResultContent(await callTool(params.name, toolArgs, isConsoleRequest))
+                         };
+                       }
+                       break;

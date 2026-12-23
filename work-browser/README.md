@@ -72,6 +72,30 @@ All variables are optional except the user when the program starts as root (supe
 | `MALRUNAR_WORK_BROWSER_OPEN_MODE` | `tab` | For the open helper: `tab` or `window` |
 | `MALRUNAR_WORK_BROWSER_OPEN_TIMEOUT` | `15` | For the open helper: seconds before the handoff is abandoned |
 
+| `MALRUNAR_WORK_BROWSER_ALLOW_MEDIA` | `0` | `1` allows camera and microphone for **every** site (a managed block in `user.js`, rewritten at each start) |
+| `MALRUNAR_WORK_BROWSER_GRANT_EXTENSION` | none | An add-on id that gets the optional permissions below before Firefox starts (only while no Firefox holds the profile) |
+| `MALRUNAR_WORK_BROWSER_GRANT_PERMISSIONS`, `..._GRANT_ORIGINS` | none | Space separated optional permissions and origins for that add-on |
+
+### Recycling a browser that has grown (optional)
+
+`bin/malrunar-work-browser-recycle` restarts the supervised browser program when its resident memory is over a
+limit on two checks in a row, your idle command exits 0 and the cooldown has passed. Nothing runs it unless you
+add a supervisord program for it (as root, for `supervisorctl`):
+
+```ini
+[program:work-browser-recycle]
+command=/opt/malrunar/work-browser/bin/malrunar-work-browser-recycle
+user=root
+```
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MALRUNAR_WORK_BROWSER_RECYCLE_IDLE_COMMAND` | required (exit 78) | A command that exits 0 when the browser is not in use; 30 s limit, anything else means in use |
+| `MALRUNAR_WORK_BROWSER_RECYCLE_LIMIT_MB` | `3072` | Resident memory of all the browser's processes |
+| `MALRUNAR_WORK_BROWSER_RECYCLE_INTERVAL_SECONDS`, `..._COOLDOWN_SECONDS` | `60`, `3600` | Time between checks, and between restarts |
+| `MALRUNAR_WORK_BROWSER_RECYCLE_VIEWER_PORT` | none | Never restart while a connection to this port is established (for example `3389`) |
+| `MALRUNAR_WORK_BROWSER_RECYCLE_PROGRAM`, `..._SUPERVISOR_CONF` | `work-browser`, `/etc/supervisor/supervisord.conf` | What `supervisorctl` restarts |
+
 supervisord passes its own environment to the program, so `docker run -e`, compose `environment:`
 or `ENV` in your image are all that is needed.
 
@@ -106,7 +130,7 @@ recorded at build time). Everything that configures the browser comes from **you
 
 ## Not included
 
-Sign-in automation, extensions, camera and microphone permissions and anything specific to a site or
-account belong in your own image. The [`media-bridge`](../media-bridge/) component's
+Sign-in automation, extensions and anything specific to a site or account belong in your own image. Camera and
+microphone are not allowed unless you set `MALRUNAR_WORK_BROWSER_ALLOW_MEDIA=1`. The [`media-bridge`](../media-bridge/) component's
 `bin/malrunar-media-profile` prints a policy that limits camera and microphone to named sites, which
 you can use as your `policies.json`.

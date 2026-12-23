@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""Restart Thunderbird when its MCP add-on (the thunderbird-mcp component) is not serving.
+
+An add-on can fail to start its server while a stale connection.json (port, token, pid) of an earlier run stays in
+place; a second start of the `thunderbird` program fixes it, and this watchdog does that start by itself. It does
+nothing unless MALRUNAR_THUNDERBIRD_WATCHDOG_ENABLED=1.
+
+Every 30 seconds it looks at the supervised program. Only when that has been RUNNING for more than 120 seconds does it
+look further, and it counts a check as bad when connection.json is missing or unreadable, names a pid that is neither
+the running Thunderbird nor one of its descendants, or its port does not accept a connection. After 3 bad checks in a
+row it runs `supervisorctl restart <program>`: nothing else is ever restarted, at most 3 times an hour. The counters
+are kept in a state file, so they survive a restart of this program.
+
+It runs as root because the supervisor configuration is root-only. It reads only the port and pid from
+connection.json; the bearer token is never logged. Every decision is one JSON line on stdout.
+Settings (MALRUNAR_THUNDERBIRD_...): WATCHDOG_ENABLED, WATCHDOG_PROGRAM, WATCHDOG_SUPERVISOR_CONF,
+WATCHDOG_STATE_FILE, MCP_CONNECTION_FILE; see ../README.md.
+"""
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+_PREFIX = "MALRUNAR_THUNDERBIRD_"
+PROGRAM = os.environ.get(_PREFIX + "WATCHDOG_PROGRAM") or "thunderbird"
+SUPERVISOR = ["supervisorctl", "-c", os.environ.get(_PREFIX + "WATCHDOG_SUPERVISOR_CONF") or "/etc/supervisor/supervisord.conf"]
+CONNECTION_FILE = Path(os.environ.get(_PREFIX + "MCP_CONNECTION_FILE") or "/tmp/thunderbird-mcp/connection.json")
+STATE_FILE = Path(os.environ.get(_PREFIX + "WATCHDOG_STATE_FILE") or "/run/malrunar-thunderbird-watchdog.json")
+CHECK_SECONDS = 30
+MIN_UPTIME_SECONDS = 120
+FAILURES_NEEDED = 3
+MAX_RESTARTS_PER_HOUR = 3
+WINDOW_SECONDS = 3600
+
+_STATUS = re.compile(r"^\S+\s+(?P<state>[A-Z]+)(?:\s+pid\s+(?P<pid>\d+),\s+uptime\s+(?:(?P<days>\d+)\s+days?,\s+)?"
+                     r"(?P<h>\d+):(?P<m>\d{2}):(?P<s>\d{2}))?")
+
+
+def parse_status(text):
+    """(state, pid, uptime_seconds) from `supervisorctl status <program>`; pid and uptime are None unless RUNNING."""
+    match = _STATUS.match(text.strip().splitlines()[0]) if text.strip() else None
+    if not match:
+        return "UNKNOWN", None, None
+    if match.group("pid") is None:
+        return match.group("state"), None, None
+    uptime = (int(match.group("days") or 0) * 86400 + int(match.group("h")) * 3600
+              + int(match.group("m")) * 60 + int(match.group("s")))
+    return match.group("state"), int(match.group("pid")), uptime
+
+
+def process_tree(root_pid, proc=Path("/proc")):
+    """root_pid and every descendant (the program may be a wrapper that starts Thunderbird as a child)."""
+    children = {}
+    try:
+        entries = list(proc.iterdir())
+    except OSError:
+        return {root_pid}
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            # /proc/<pid>/stat: "pid (comm) state ppid ..."; comm may contain spaces and parentheses.
+            fields = (entry / "stat").read_text().rpartition(")")[2].split()
+            children.setdefault(int(fields[1]), []).append(int(entry.name))
+        except (OSError, ValueError, IndexError):
+            continue
+    tree, queue = {root_pid}, [root_pid]
+    while queue:
+        for child in children.get(queue.pop(), ()):
+            if child not in tree:
+                tree.add(child)
+                queue.append(child)
+    return tree
+
+
+def port_accepts(port, timeout=3):
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+class Watchdog:
+    def __init__(self, now=time.time, run=subprocess.run, connect=port_accepts, tree=process_tree,
+                 connection_file=CONNECTION_FILE, state_file=STATE_FILE, emit=None):
+        self.now, self.run, self.connect, self.tree = now, run, connect, tree
+        self.connection_file, self.state_file = Path(connection_file), Path(state_file)
+        self.emit = emit or (lambda line: print(line, flush=True))
+        self.restarts, self.failures = [], 0
+        self.load()
+
+    # -- persistence -------------------------------------------------------------
+    def load(self):
+        try:
+            data = json.loads(self.state_file.read_text())
+            self.restarts = [float(value) for value in data.get("restarts", [])]
+            self.failures = int(data.get("failures", 0))
+        except (OSError, ValueError, TypeError, AttributeError):
+            self.restarts, self.failures = [], 0
+
+    def save(self):
+        try:
+            temporary = self.state_file.with_name(self.state_file.name + ".tmp")
+            temporary.write_text(json.dumps({"restarts": self.restarts, "failures": self.failures}))
+            os.replace(temporary, self.state_file)
+        except OSError:
+            pass  # counters are best effort; the in-memory copy still bounds restarts
+
+    def log(self, decision, **details):
+        self.emit(json.dumps({"ts": int(self.now()), "program": PROGRAM, "decision": decision, **details},
+                             sort_keys=True))
+
+    # -- one check -----------------------------------------------------------------
+    def thunderbird_status(self):
+        result = self.run([*SUPERVISOR, "status", PROGRAM], capture_output=True, text=True, timeout=20)
+        return parse_status(result.stdout or "")
+
+    def assess(self, pid):
+        """None when the add-on is serving, otherwise the reason it is not."""
+        try:
+            data = json.loads(self.connection_file.read_text())
+            port = int(data["port"])
+            recorded_pid = data.get("pid")
+        except FileNotFoundError:
+            return "connection_file_missing"
+        except (OSError, ValueError, KeyError, TypeError):
+            return "connection_file_unreadable"
+        if isinstance(recorded_pid, int) and recorded_pid not in self.tree(pid):
+            return "pid_not_running_thunderbird"
+        if not self.connect(port):
+            return "port_closed"
+        return None
+
+    def check(self):
+        try:
+            state, pid, uptime = self.thunderbird_status()
+        except (OSError, subprocess.SubprocessError):
+            self.failures = 0
+            self.log("skip", reason="supervisorctl_unavailable")
+            return
+        if state != "RUNNING" or uptime is None or uptime <= MIN_UPTIME_SECONDS:
+            self.failures = 0
+            self.save()
+            self.log("skip", reason="not_running_long_enough", state=state, uptime=uptime)
+            return
+        reason = self.assess(pid)
+        if reason is None:
+            self.failures = 0
+            self.save()
+            self.log("ok", pid=pid, uptime=uptime)
+            return
+        self.failures += 1
+        if self.failures < FAILURES_NEEDED:
+            self.save()
+            self.log("bad", reason=reason, failures=self.failures, needed=FAILURES_NEEDED)
+            return
+        now = self.now()
+        self.restarts = [stamp for stamp in self.restarts if now - stamp < WINDOW_SECONDS]
+        if len(self.restarts) >= MAX_RESTARTS_PER_HOUR:
+            self.save()
+            self.log("restart_suppressed", reason=reason, failures=self.failures, restarts_in_window=len(self.restarts))
+            return
+        self.restarts.append(now)
+        self.failures = 0
+        self.save()
+        try:
+            result = self.run([*SUPERVISOR, "restart", PROGRAM], capture_output=True, text=True, timeout=120)
+            self.log("restart", reason=reason, returncode=result.returncode, restarts_in_window=len(self.restarts))
+        except (OSError, subprocess.SubprocessError) as error:
+            self.log("restart_failed", reason=reason, error=type(error).__name__)
+
+    def serve(self, sleep=time.sleep):
+        while True:
+            try:
+                self.check()
+            except Exception as error:  # never die: a dead watchdog is worse than a noisy one
+                self.log("error", error=type(error).__name__)
+            sleep(CHECK_SECONDS)
+
+
+def main():
+    if os.environ.get(_PREFIX + "WATCHDOG_ENABLED") != "1":
+        return 0
+    Watchdog().serve()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

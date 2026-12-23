@@ -29,6 +29,9 @@ function converse(requests) {
   assert.equal(byId[1].result.serverInfo.name, 'thunderbird-mcp');
   const names = (byId[2].result?.tools || []).map((tool) => tool.name);
   assert.ok(names.includes('listAccounts') && names.includes('listFolders') && names.includes('searchMessages'), `tools/list from the add-on: ${names.join(',')}`);
+  if (process.env.EXPECT_PATCHED) {
+    assert.ok(names.includes('getThread') && names.includes('listFolderMessages'), `the patched add-on's tools: ${names.join(',')}`);
+  }
   assert.ok(byId[3].result && !byId[3].error, `listAccounts: ${JSON.stringify(byId[3])}`);
   console.log(`bridge + add-on in Thunderbird: ${names.length} tools, listAccounts answered`);
 })().catch((error) => { console.error(error); process.exit(1); });

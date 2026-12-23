@@ -9,6 +9,7 @@
 #   bin/malrunar-thunderbird-mcp   a wrapper: checks that node is there (exit 78 and a message when it is not), maps
 #                                  MALRUNAR_THUNDERBIRD_MCP_* settings to the bridge's own, then runs the bridge
 #   share/                  a policy fragment that installs the add-on, and an example client configuration
+#   consumer/                      an optional patchset a consumer applies to its own copy (apply.py; needs python3)
 #   UPSTREAM-LICENSE (MIT), LICENSE (Apache-2.0, for the files of this repository), SOURCE.txt, README.md
 # It does not contain Thunderbird and does not modify it: the add-on is installed into a Thunderbird by the
 # consumer (a policy fragment is provided), which is the consumer's modification to make. It needs the `node`
@@ -47,3 +48,4 @@ COPY --link --from=build /out/ /
 COPY --link LICENSE README.md /opt/malrunar/thunderbird-mcp/
 COPY --link bin/ /opt/malrunar/thunderbird-mcp/bin/
 COPY --link share/ /opt/malrunar/thunderbird-mcp/share/
+COPY --link consumer/ /opt/malrunar/thunderbird-mcp/consumer/
