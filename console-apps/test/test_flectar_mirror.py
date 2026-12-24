@@ -430,6 +430,18 @@ class StaleReadTests(MirrorCase):
         self.assertEqual([t for t, _ in self.client.calls[before:]], ["listFolders"])
 
 
+class BodyMemoryTests(MirrorCase):
+    async def test_an_evicted_body_is_served_again_from_the_mirror(self):
+        eids = [jmap.email_id(INBOX, mid) for mid in ("in-1", "in-2")]
+        for mid in ("in-1", "in-2"):
+            self.assertTrue(self.mirror.put_body(INBOX, mid, {"text": mid * 1000}))
+        first = jmap.detail(eids[0])
+        with patch.object(jmap.DETAILS, "limit", jmap.DETAILS.size + 100):     # room for one of the two
+            jmap.detail(eids[1])
+            self.assertEqual(list(jmap.DETAILS), [eids[1]])
+            self.assertEqual(jmap.detail(eids[0]), first)     # reset_bridge(): a call to the mail client would fail
+
+
 class PagingTests(MirrorCase):
     def http_page(self, calls):
         def jget(path):
