@@ -21,7 +21,7 @@ index 50698590..1d9cb79b 100644
  #[cfg(target_arch = "wasm32")]
  pub use web::{
 diff --git a/crates/session/src/native.rs b/crates/session/src/native.rs
-index ae8010e7..ccecafd6 100644
+index ae8010e7..de945abd 100644
 --- a/crates/session/src/native.rs
 +++ b/crates/session/src/native.rs
 @@ -1,5 +1,6 @@
@@ -84,6 +84,28 @@ index ae8010e7..ccecafd6 100644
                  return Ok((app, token));
              }
              trace_token(&format!(
+@@ -443,7 +455,9 @@ mod tests {
+         let native = NativeHttp::new(Duration::from_secs(5), 1).unwrap();
+         let scope = Scope::graph("User.Read");
+         assert_eq!(
+-            native.token(&session, &scope, false).await,
++            native
++                .token(&session, &scope, false, &AtomicBool::new(false))
++                .await,
+             None,
+             "the page path sends it"
+         );
+@@ -452,7 +466,9 @@ mod tests {
+             native.failed.lock().unwrap().is_empty(),
+             "not a failure to share"
+         );
+-        assert_eq!(native.token(&session, &scope, false).await, None);
++        assert_eq!(native
++                .token(&session, &scope, false, &AtomicBool::new(false))
++                .await, None);
+         assert_eq!(tab.expressions().len(), 2, "each caller looks it up");
+     }
+ 
 diff --git a/crates/session/src/reload_gate.rs b/crates/session/src/reload_gate.rs
 new file mode 100644
 index 00000000..af0b130f
