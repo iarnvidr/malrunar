@@ -20,18 +20,83 @@ index 50698590..1d9cb79b 100644
  pub use session::{Session, TabHold};
  #[cfg(target_arch = "wasm32")]
  pub use web::{
+diff --git a/crates/session/src/native.rs b/crates/session/src/native.rs
+index ae8010e7..ccecafd6 100644
+--- a/crates/session/src/native.rs
++++ b/crates/session/src/native.rs
+@@ -1,5 +1,6 @@
+ use std::collections::HashMap;
+ use std::future::Future;
++use std::sync::atomic::{AtomicBool, Ordering};
+ use std::sync::{Arc, Mutex};
+ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+ 
+@@ -180,7 +181,12 @@ impl NativeHttp {
+                 .run_with_token(app, scope, TOKEN_BODY, &json!({}), force_refresh)
+                 .await?;
+             match value {
+-                Value::String(token) => Ok((app, token)),
++                Value::String(token) => {
++                    if !force_refresh {
++                        session.token_read(scope);
++                    }
++                    Ok((app, token))
++                }
+                 _ => Err(crate::error::Error::Cdp("token lookup gave no text".into())),
+             }
+         };
+@@ -205,10 +211,12 @@ impl NativeHttp {
+         if !requests.iter().all(|request| eligible(request)) {
+             return None;
+         }
++        // Set when the token is read from the page now rather than held from before.
++        let read = AtomicBool::new(false);
+         let credential = if requests.iter().all(|request| request.anonymous) {
+             None
+         } else {
+-            Some(self.token(session, scope, force_refresh).await?)
++            Some(self.token(session, scope, force_refresh, &read).await?)
+         };
+         if let Some(trace) = current() {
+             trace.set_phase(Phase::Answer);
+@@ -223,6 +231,8 @@ impl NativeHttp {
+         }
+         if answers.iter().any(|answer| answer.status == 401) {
+             self.forget(scope);
++        } else if read.load(Ordering::Relaxed) && !force_refresh {
++            session.token_read(scope);
+         }
+         Some(answers)
+     }
+@@ -232,6 +242,7 @@ impl NativeHttp {
+         session: &Session,
+         scope: &Scope,
+         force_refresh: bool,
++        read: &AtomicBool,
+     ) -> Option<(App, String)> {
+         let margin = session.config.refresh_margin;
+         let lookup = move || async move {
+@@ -249,6 +260,7 @@ impl NativeHttp {
+                     "token from page in"
+                 };
+                 trace_token(&format!("{how} {} ms", started.elapsed().as_millis()));
++                read.store(true, Ordering::Relaxed);
+                 return Ok((app, token));
+             }
+             trace_token(&format!(
 diff --git a/crates/session/src/reload_gate.rs b/crates/session/src/reload_gate.rs
 new file mode 100644
-index 00000000..3f481a35
+index 00000000..79d06b0c
 --- /dev/null
 +++ b/crates/session/src/reload_gate.rs
-@@ -0,0 +1,127 @@
+@@ -0,0 +1,199 @@
 +//! How often a missing token may reload the app. One gate serves every session on one browser.
 +//!
-+//! Each missing token may reload once at once. While any stays missing, all further reloads share
-+//! one interval that doubles up to [`LONGEST`]. Looking for a token without reloading is not gated.
++//! Each missing token may reload at once the first time, then after an interval of its own that
++//! doubles up to [`LONGEST`]. A reload serves every token that is due while it runs, and whoever
++//! asks meanwhile looks on without reloading. Looking for a token once is never gated.
 +
-+use std::collections::HashSet;
++use std::collections::HashMap;
 +use std::sync::{Arc, Mutex, MutexGuard};
 +use std::time::Duration;
 +
@@ -39,13 +104,30 @@ index 00000000..3f481a35
 +
 +pub(crate) const LONGEST: Duration = Duration::from_secs(30 * 60);
 +
++struct Missing {
++    /// Reloads spent on this token.
++    reloads: u32,
++    next: Instant,
++    /// The reload after which the wait for this token already ended without it.
++    gave_up: Option<Instant>,
++}
++
 +#[derive(Default)]
 +struct State {
-+    /// Tokens a reload was spent on and that have not been found since.
-+    missing: HashSet<String>,
-+    /// Reloads since nothing was missing.
-+    reloads: u32,
-+    next: Option<Instant>,
++    /// Tokens a reload was spent on and that have not been read since.
++    missing: HashMap<String, Missing>,
++    /// Start of the last reload.
++    last: Option<Instant>,
++}
++
++/// How to wait for a token.
++#[derive(Debug, PartialEq, Eq)]
++pub(crate) struct Turn {
++    /// `Some` when the caller is to reload, with the time until this token's next reload. `None`
++    /// when a reload is already running.
++    pub(crate) reload: Option<Duration>,
++    /// Keep looking until then.
++    pub(crate) until: Instant,
 +}
 +
 +#[derive(Clone, Default)]
@@ -57,30 +139,55 @@ index 00000000..3f481a35
 +        *self.state() = State::default();
 +    }
 +
-+    /// `Some` when the caller may reload for `key` now, with the time until the next such reload.
-+    /// `first` is the interval after one reload.
-+    pub(crate) fn admit(&self, key: &str, first: Duration) -> Option<Duration> {
++    /// `None` when the caller is not to wait for `key`. `first` is the interval after one reload,
++    /// `window` how long a reload is waited for.
++    pub(crate) fn admit(&self, key: &str, first: Duration, window: Duration) -> Option<Turn> {
 +        let mut state = self.state();
 +        let now = Instant::now();
-+        if state.missing.contains(key) && state.next.is_some_and(|next| now < next) {
-+            return None;
++        let running = state.last.filter(|&last| now < last + window);
++        let start = running.unwrap_or(now);
++        let entry = state.missing.get(key);
++        if entry.is_some_and(|entry| now < entry.next) {
++            let gave_up = entry.and_then(|entry| entry.gave_up);
++            return running.filter(|&last| gave_up != Some(last)).map(|last| Turn {
++                reload: None,
++                until: last + window,
++            });
 +        }
-+        let interval = first
-+            .saturating_mul(1 << state.reloads.min(16))
-+            .min(LONGEST);
-+        state.missing.insert(key.to_owned());
-+        state.reloads = state.reloads.saturating_add(1);
-+        state.next = Some(now + interval);
-+        Some(interval)
++        let reloads = entry.map_or(0, |entry| entry.reloads);
++        let interval = first.saturating_mul(1 << reloads.min(16)).min(LONGEST);
++        state.missing.insert(
++            key.to_owned(),
++            Missing {
++                reloads: reloads.saturating_add(1),
++                next: start + interval,
++                gave_up: None,
++            },
++        );
++        state.last = Some(start);
++        Some(Turn {
++            reload: running.is_none().then_some(interval),
++            until: start + window,
++        })
 +    }
 +
-+    /// The token for `key` turned up. The backoff ends once no token is missing any more: tokens
-+    /// that were never missing must not end it, or one permanently missing token never backs off.
-+    pub(crate) fn found(&self, key: &str) {
++    /// The wait for `key` ended without it: nobody waits for it again on the same reload.
++    pub(crate) fn gave_up(&self, key: &str) {
 +        let mut state = self.state();
-+        if state.missing.remove(key) && state.missing.is_empty() {
-+            *state = State::default();
++        let last = state.last;
++        if let Some(entry) = state.missing.get_mut(key) {
++            entry.gave_up = last;
 +        }
++    }
++
++    /// The token for `key` was read from the page: its backoff ends.
++    pub(crate) fn found(&self, key: &str) {
++        self.state().missing.remove(key);
++    }
++
++    #[cfg(test)]
++    pub(crate) fn is_missing(&self, key: &str) -> bool {
++        self.state().missing.contains_key(key)
 +    }
 +
 +    fn state(&self) -> MutexGuard<'_, State> {
@@ -95,11 +202,17 @@ index 00000000..3f481a35
 +    use super::*;
 +
 +    const FIRST: Duration = Duration::from_secs(240);
++    const WINDOW: Duration = Duration::from_secs(60);
++
++    fn reloads(gate: &ReloadGate, key: &str) -> bool {
++        gate.admit(key, FIRST, WINDOW)
++            .is_some_and(|turn| turn.reload.is_some())
++    }
 +
 +    /// Asks for `key` every second until it may reload, and says after how long.
-+    async fn seconds_until_admitted(gate: &ReloadGate, key: &str) -> u64 {
++    async fn seconds_until_reload(gate: &ReloadGate, key: &str) -> u64 {
 +        let start = Instant::now();
-+        while gate.admit(key, FIRST).is_none() {
++        while !reloads(gate, key) {
 +            advance(Duration::from_secs(1)).await;
 +        }
 +        start.elapsed().as_secs()
@@ -110,51 +223,74 @@ index 00000000..3f481a35
 +        let gate = ReloadGate::default();
 +        let mut waits = Vec::new();
 +        for _ in 0..7 {
-+            waits.push(seconds_until_admitted(&gate, "a").await);
++            waits.push(seconds_until_reload(&gate, "a").await);
 +        }
 +        assert_eq!(waits, [0, 240, 480, 960, 1800, 1800, 1800]);
 +    }
 +
 +    #[tokio::test(start_paused = true)]
-+    async fn several_missing_tokens_share_one_interval() {
++    async fn one_tokens_backoff_does_not_delay_another() {
 +        let gate = ReloadGate::default();
-+        for key in ["a", "b", "c"] {
-+            assert!(gate.admit(key, FIRST).is_some(), "the first miss is not delayed");
++        for _ in 0..6 {
++            seconds_until_reload(&gate, "a").await;
 +        }
++        advance(WINDOW).await;
++        assert_eq!(seconds_until_reload(&gate, "b").await, 0);
++        assert_eq!(seconds_until_reload(&gate, "b").await, 240);
++    }
++
++    #[tokio::test(start_paused = true)]
++    async fn one_reload_serves_the_tokens_missing_while_it_runs() {
++        let gate = ReloadGate::default();
++        let first = Instant::now();
++        assert!(reloads(&gate, "a"));
++        advance(Duration::from_secs(10)).await;
++        let joined = Turn {
++            reload: None,
++            until: first + WINDOW,
++        };
++        assert_eq!(gate.admit("b", FIRST, WINDOW), Some(joined));
++        // Backing off, but the reload is running: look on, unless this wait already ended.
++        assert!(gate.admit("a", FIRST, WINDOW).is_some());
++        gate.gave_up("a");
++        assert_eq!(gate.admit("a", FIRST, WINDOW), None);
++        advance(WINDOW).await;
++        assert_eq!(gate.admit("b", FIRST, WINDOW), None);
++    }
++
++    #[tokio::test(start_paused = true)]
++    async fn three_missing_tokens_reload_at_most_three_times_as_often() {
++        let gate = ReloadGate::default();
 +        let start = Instant::now();
-+        let mut reloads = 0;
-+        while start.elapsed() < Duration::from_secs(10 * 3600) {
++        let mut count = 0;
++        // Settle at the cap first, then count ten hours.
++        while start.elapsed() < Duration::from_secs(11 * 3600) {
 +            for key in ["a", "b", "c"] {
-+                reloads += u32::from(gate.admit(key, FIRST).is_some());
++                let reload = reloads(&gate, key);
++                count += u32::from(reload && start.elapsed() >= Duration::from_secs(3600));
++                advance(Duration::from_secs(30)).await;
 +            }
-+            advance(Duration::from_secs(30)).await;
 +        }
-+        assert!((19..=21).contains(&reloads), "{reloads} reloads in 10 hours");
++        assert!(count <= 60, "{count} reloads in 10 hours");
 +    }
 +
 +    #[tokio::test(start_paused = true)]
-+    async fn a_token_that_was_never_missing_does_not_end_the_backoff() {
++    async fn finding_a_token_or_a_reset_ends_its_backoff() {
 +        let gate = ReloadGate::default();
-+        assert!(gate.admit("a", FIRST).is_some());
++        assert!(reloads(&gate, "a"));
++        advance(WINDOW).await;
++        assert!(reloads(&gate, "b"));
++        advance(WINDOW).await;
 +        gate.found("b");
-+        assert!(gate.admit("a", FIRST).is_none());
-+    }
-+
-+    #[tokio::test(start_paused = true)]
-+    async fn finding_the_last_missing_token_or_a_reset_ends_the_backoff() {
-+        let gate = ReloadGate::default();
-+        gate.admit("a", FIRST);
-+        gate.admit("b", FIRST);
-+        gate.found("b");
-+        assert!(gate.admit("a", FIRST).is_none(), "a is still missing");
-+        gate.found("a");
-+        assert_eq!(gate.admit("a", FIRST), Some(FIRST));
++        assert!(!reloads(&gate, "a"), "a is still missing");
++        assert!(reloads(&gate, "b"));
++        advance(WINDOW).await;
 +        gate.clone().reset();
-+        assert_eq!(gate.admit("a", FIRST), Some(FIRST));
++        assert!(reloads(&gate, "a"));
 +    }
 +}
 diff --git a/crates/session/src/session.rs b/crates/session/src/session.rs
-index b39bdd96..b0a58b05 100644
+index b39bdd96..ff1f4f31 100644
 --- a/crates/session/src/session.rs
 +++ b/crates/session/src/session.rs
 @@ -13,9 +13,10 @@ pub(crate) use crate::config::{FETCH_SCRIPT, NOT_GRANTED_PREFIX};
@@ -209,7 +345,7 @@ index b39bdd96..b0a58b05 100644
              token_waits: Arc::default(),
              tenant: Some(tenant_id.to_ascii_lowercase().into()),
              ..self.clone()
-@@ -272,22 +278,29 @@ impl Session {
+@@ -272,22 +278,39 @@ impl Session {
          scope: &Scope,
          force_refresh: bool,
      ) -> Result<String> {
@@ -242,12 +378,22 @@ index b39bdd96..b0a58b05 100644
 +                )
 +                .await?
 +            {
-+                Value::String(token) => token,
++                Value::String(token) => {
++                    if !force_refresh {
++                        self.token_read(scope);
++                    }
++                    token
++                }
 +                _ => return Err(Error::Cdp("token lookup gave no text".into())),
 +            }
 +        };
-+        self.reloads.found(&self.token_key(scope));
 +        Ok(token)
++    }
++
++    /// A token for `scope` was newly read from the page, not for a 401: its backoff ends. A token
++    /// held in Rust says nothing about the page.
++    pub(crate) fn token_read(&self, scope: &Scope) {
++        self.reloads.found(&self.token_key(scope));
 +    }
 +
 +    fn token_key(&self, scope: &Scope) -> String {
@@ -255,7 +401,7 @@ index b39bdd96..b0a58b05 100644
      }
  
      /// Keeps the app tab where it is until the guard drops, e.g. for the length of a call.
-@@ -309,16 +322,16 @@ impl Session {
+@@ -309,16 +332,21 @@ impl Session {
          scope: &Scope,
      ) -> Result<(Vec<ApiResponse>, Path)> {
          let results = self.find_token_and_run(requests, scope).await?;
@@ -263,9 +409,14 @@ index b39bdd96..b0a58b05 100644
 -            .lock()
 -            .unwrap()
 -            .remove(&scope.to_string());
-+        // Anonymous requests succeed without any token.
-+        if requests.iter().any(|request| !request.anonymous) {
-+            self.reloads.found(&self.token_key(scope));
++        // Native requests say so themselves. Anonymous requests succeed without any token.
++        let (answers, path) = &results;
++        if *path == Path::Page
++            && self.force_refresh.load(Ordering::SeqCst) == 0
++            && answers.iter().all(|answer| answer.status != 401)
++            && requests.iter().any(|request| !request.anonymous)
++        {
++            self.token_read(scope);
 +        }
          Ok(results)
      }
@@ -277,7 +428,7 @@ index b39bdd96..b0a58b05 100644
      }
  
      async fn find_token_and_run(
-@@ -366,7 +379,7 @@ impl Session {
+@@ -366,7 +394,7 @@ impl Session {
                  .as_deref()
                  .is_some_and(crate::error::is_refusal);
          if !refused_guest {
@@ -286,7 +437,7 @@ index b39bdd96..b0a58b05 100644
              let turn = self
                  .token_waits
                  .lock()
-@@ -392,13 +405,17 @@ impl Session {
+@@ -392,18 +420,30 @@ impl Session {
                      turn
                  }
              };
@@ -298,20 +449,35 @@ index b39bdd96..b0a58b05 100644
 -                .is_some_and(|until| Instant::now() < *until);
 -            if !cooling_down {
 +            // Counted before the wait, so that a caller dropped during it cannot reload for free.
-+            let admitted = self.reloads.admit(
-+                &self.token_key(scope),
++            let key = self.token_key(scope);
++            let turn = self.reloads.admit(
++                &key,
 +                self.config.token_wait + self.config.token_cooldown,
++                self.config.token_wait,
 +            );
-+            if let Some(interval) = admitted {
-+                eprintln!(
-+                    "session: reloading Teams for a missing token ({}); if it stays missing, the next reload is in {} s at the earliest",
-+                    loggable(scope),
-+                    interval.as_secs()
-+                );
++            if let Some(turn) = turn {
                  if let Some(trace) = trace::current() {
                      trace.set_phase(Phase::TokenReload);
                  }
-@@ -449,10 +466,6 @@ impl Session {
+-                self.reload_all().await;
+-                let deadline = Instant::now() + self.config.token_wait;
++                if let Some(interval) = turn.reload {
++                    eprintln!(
++                        "session: reloading Teams for a missing token ({}); if it stays missing, its next reload is in {} s at the earliest",
++                        loggable(scope),
++                        interval.as_secs()
++                    );
++                    self.reload_all().await;
++                }
++                // A caller that joins a running reload looks until that one's wait ends.
++                let deadline = match turn.reload {
++                    Some(_) => Instant::now() + self.config.token_wait,
++                    None => turn.until,
++                };
+                 let mut refusals = 0;
+                 let mut on_login_page_since: Option<Instant> = None;
+                 while Instant::now() < deadline {
+@@ -449,10 +489,7 @@ impl Session {
                          break;
                      }
                  }
@@ -319,10 +485,11 @@ index b39bdd96..b0a58b05 100644
 -                    scope.to_string(),
 -                    Instant::now() + self.config.token_cooldown,
 -                );
++                self.reloads.gave_up(&key);
              }
          }
          let diagnosis = self.transport.diagnose().await?;
-@@ -634,6 +647,16 @@ impl Session {
+@@ -634,6 +671,16 @@ impl Session {
      }
  }
  
@@ -339,7 +506,7 @@ index b39bdd96..b0a58b05 100644
  /// Which way an attempt went out: from Rust or through the app page.
  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
  enum Path {
-@@ -1067,6 +1090,93 @@ mod tests {
+@@ -1067,6 +1114,164 @@ mod tests {
          );
      }
  
@@ -428,6 +595,77 @@ index b39bdd96..b0a58b05 100644
 +        session.drop_all().await;
 +        assert!(session.batch(&request, &scope).await.is_err());
 +        assert_eq!(browser.count(), 2);
++    }
++
++    #[tokio::test(start_paused = true)]
++    async fn a_session_that_meets_a_running_reload_waits_for_its_token() {
++        let browser =
++            Reloads::signed_out(vec![page_result(200, None), page_result(200, None)]);
++        let gate = ReloadGate::default();
++        let mut sessions = Vec::new();
++        for _ in 0..2 {
++            sessions.push(
++                Session::with_transport(browser.clone(), SessionConfig::default())
++                    .await
++                    .unwrap()
++                    .with_reload_gate(gate.clone()),
++            );
++        }
++        let request = [Request::get("https://graph.microsoft.com/v1.0/me")];
++        let scope = Scope::graph("User.Read");
++        let second = async {
++            sleep(Duration::from_secs(10)).await;
++            sessions[1].batch(&request, &scope).await
++        };
++        let sign_in = async {
++            sleep(Duration::from_secs(20)).await;
++            browser.signed_in.store(true, Ordering::SeqCst);
++        };
++        let (first, second, ()) =
++            tokio::join!(sessions[0].batch(&request, &scope), second, sign_in);
++        assert_eq!(first.unwrap()[0].status, 200);
++        assert_eq!(second.unwrap()[0].status, 200);
++        assert_eq!(browser.count(), 1);
++    }
++
++    /// Marks `scope` as missing, as a reload for it does.
++    fn miss(session: &Session, scope: &Scope) -> String {
++        let key = session.token_key(scope);
++        let wait = Duration::from_secs(60);
++        session.reloads.admit(&key, wait, wait);
++        key
++    }
++
++    #[tokio::test]
++    async fn a_held_or_refreshed_token_does_not_end_the_backoff() {
++        let tab = ScriptedTab::answering(vec![
++            json!(token_expiring_in(3600)),
++            json!(token_expiring_in(3600)),
++        ]);
++        let session = native_session(tab).await;
++        let scope = ic3();
++        let key = miss(&session, &scope);
++        session.access_token(App::Teams, &scope, false).await.unwrap();
++        assert!(!session.reloads.is_missing(&key), "read from the page");
++        miss(&session, &scope);
++        session.access_token(App::Teams, &scope, false).await.unwrap();
++        assert!(session.reloads.is_missing(&key), "held in Rust");
++        session.access_token(App::Teams, &scope, true).await.unwrap();
++        assert!(session.reloads.is_missing(&key), "refreshed after a 401");
++    }
++
++    #[tokio::test(start_paused = true)]
++    async fn a_401_does_not_end_the_backoff() {
++        let tab = ScriptedTab::answering(vec![page_result(401, None), page_result(401, None)]);
++        let session = Session::with_transport(tab, SessionConfig::default())
++            .await
++            .unwrap();
++        let scope = Scope::graph("User.Read");
++        let key = miss(&session, &scope);
++        let request = [Request::get("https://graph.microsoft.com/v1.0/me")];
++        let answers = session.batch(&request, &scope).await.unwrap();
++        assert_eq!(answers[0].status, 401);
++        assert!(session.reloads.is_missing(&key));
 +    }
 +
      #[test]
@@ -559,7 +797,7 @@ index 51ab0159..bb31bfbe 100644
      policy: Policy,
  ) -> axum::Router {
 diff --git a/crates/web-backend/src/native.rs b/crates/web-backend/src/native.rs
-index 70ed27f6..73ce735f 100644
+index 70ed27f6..0bf2406e 100644
 --- a/crates/web-backend/src/native.rs
 +++ b/crates/web-backend/src/native.rs
 @@ -15,7 +15,7 @@ use calling_wire::bridge::StartKind;
@@ -571,7 +809,18 @@ index 70ed27f6..73ce735f 100644
  use tokio::sync::{mpsc, watch};
  
  use crate::Backend;
-@@ -127,6 +127,7 @@ impl Backend for NativeBackend {
+@@ -24,6 +24,10 @@ use crate::devices::DevicePlan;
+ const START_RETRY_STEPS: [Duration; 3] =
+     [Duration::from_secs(2), Duration::from_secs(5), Duration::from_secs(10)];
+ const START_RETRY_STEADY: Duration = Duration::from_secs(30);
++/// A supervisor may act on this many failed starts in a row. Each of them takes at least this
++/// long, as when every start waited for its own reloads, so a short outage does not add up to it.
++const PACED_STARTS: usize = 4;
++const PACED_START: Duration = Duration::from_secs(120);
+ 
+ #[derive(Clone)]
+ pub struct NativeBackend {
+@@ -127,6 +131,7 @@ impl Backend for NativeBackend {
  /// stream. The events outlive restarts of the engine.
  pub fn spawn_engine(
      transport: Arc<dyn Transport>,
@@ -579,16 +828,27 @@ index 70ed27f6..73ce735f 100644
      ringable: bool,
      devices: DevicePlan,
  ) -> (NativeBackend, mpsc::UnboundedReceiver<EngineEvent>) {
-@@ -144,7 +145,7 @@ pub fn spawn_engine(
+@@ -144,7 +149,8 @@ pub fn spawn_engine(
      tokio::spawn(async move {
          let mut failures = 0usize;
          loop {
 -            match start_once(&transport, ringable).await {
++            let attempted = tokio::time::Instant::now();
 +            match start_once(&transport, &reloads, ringable).await {
                  Ok((started, mut stream)) => {
                      failures = 0;
                      {
-@@ -180,14 +181,17 @@ pub fn spawn_engine(
+@@ -166,6 +172,9 @@ pub fn spawn_engine(
+                     eprintln!("web-backend: call engine stopped, restarting");
+                 }
+                 Err(message) => {
++                    if failures < PACED_STARTS {
++                        tokio::time::sleep_until(attempted + PACED_START).await;
++                    }
+                     let delay = START_RETRY_STEPS.get(failures).copied().unwrap_or(START_RETRY_STEADY);
+                     failures += 1;
+                     eprintln!("web-backend: call engine did not start ({message}); retrying in {}s", delay.as_secs());
+@@ -180,14 +189,17 @@ pub fn spawn_engine(
  
  async fn start_once(
      transport: &Arc<dyn Transport>,

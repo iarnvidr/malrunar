@@ -214,10 +214,12 @@ build prints the tree it got) and bump `VERSION`.
 
 ## Upgrading from `0.10.1-web.3`
 
-- When a token cannot be had, the backend reloads Teams less and less often instead of on every retry: after the
-  first try, the further reloads are shared by all missing tokens and are 4, 8, 16 and then 30 minutes apart.
-  It keeps looking for the token without reloading as often as before. Finding the missing tokens or a relaunch of
-  the managed browser ends the backoff, and so does restarting the backend. Each such reload is one log line.
+- When a token cannot be had, the backend reloads Teams less and less often instead of on every retry: each
+  missing token reloads at once the first time and then 4, 8, 16 and at most every 30 minutes, whatever the others
+  do. One reload serves the tokens that are missing at the same moment. It keeps looking without reloading as often
+  as before. Reading the token from the page (not after a 401) or a relaunch of the managed browser ends its
+  backoff, and so does restarting the backend. Each such reload is one log line.
+- The first four failed starts of the call engine take at least two minutes each.
 
 ## Upgrading from `0.10.1-web.2`
 
