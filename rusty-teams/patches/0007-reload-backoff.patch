@@ -86,15 +86,15 @@ index ae8010e7..ccecafd6 100644
              trace_token(&format!(
 diff --git a/crates/session/src/reload_gate.rs b/crates/session/src/reload_gate.rs
 new file mode 100644
-index 00000000..79d06b0c
+index 00000000..af0b130f
 --- /dev/null
 +++ b/crates/session/src/reload_gate.rs
-@@ -0,0 +1,199 @@
+@@ -0,0 +1,222 @@
 +//! How often a missing token may reload the app. One gate serves every session on one browser.
 +//!
 +//! Each missing token may reload at once the first time, then after an interval of its own that
-+//! doubles up to [`LONGEST`]. A reload serves every token that is due while it runs, and whoever
-+//! asks meanwhile looks on without reloading. Looking for a token once is never gated.
++//! doubles up to [`LONGEST`]. A reload serves every token that is due early in its wait; one that
++//! is due later looks on without reloading and stays due. Looking for a token once is never gated.
 +
 +use std::collections::HashMap;
 +use std::sync::{Arc, Mutex, MutexGuard};
@@ -152,6 +152,13 @@ index 00000000..79d06b0c
 +            return running.filter(|&last| gave_up != Some(last)).map(|last| Turn {
 +                reload: None,
 +                until: last + window,
++            });
++        }
++        // Too little of the running reload is left to count it as this token's own.
++        if running.is_some_and(|last| now >= last + window / 2) {
++            return Some(Turn {
++                reload: None,
++                until: start + window,
 +            });
 +        }
 +        let reloads = entry.map_or(0, |entry| entry.reloads);
@@ -256,6 +263,22 @@ index 00000000..79d06b0c
 +        assert_eq!(gate.admit("a", FIRST, WINDOW), None);
 +        advance(WINDOW).await;
 +        assert_eq!(gate.admit("b", FIRST, WINDOW), None);
++    }
++
++    #[tokio::test(start_paused = true)]
++    async fn a_late_joiner_stays_due_for_its_own_reload() {
++        let gate = ReloadGate::default();
++        let first = Instant::now();
++        assert!(reloads(&gate, "a"));
++        advance(Duration::from_secs(55)).await;
++        let joined = Turn {
++            reload: None,
++            until: first + WINDOW,
++        };
++        assert_eq!(gate.admit("b", FIRST, WINDOW), Some(joined));
++        assert!(!gate.is_missing("b"));
++        advance(Duration::from_secs(5)).await;
++        assert!(reloads(&gate, "b"));
 +    }
 +
 +    #[tokio::test(start_paused = true)]
@@ -797,7 +820,7 @@ index 51ab0159..bb31bfbe 100644
      policy: Policy,
  ) -> axum::Router {
 diff --git a/crates/web-backend/src/native.rs b/crates/web-backend/src/native.rs
-index 70ed27f6..0bf2406e 100644
+index 70ed27f6..73ce735f 100644
 --- a/crates/web-backend/src/native.rs
 +++ b/crates/web-backend/src/native.rs
 @@ -15,7 +15,7 @@ use calling_wire::bridge::StartKind;
@@ -809,18 +832,7 @@ index 70ed27f6..0bf2406e 100644
  use tokio::sync::{mpsc, watch};
  
  use crate::Backend;
-@@ -24,6 +24,10 @@ use crate::devices::DevicePlan;
- const START_RETRY_STEPS: [Duration; 3] =
-     [Duration::from_secs(2), Duration::from_secs(5), Duration::from_secs(10)];
- const START_RETRY_STEADY: Duration = Duration::from_secs(30);
-+/// A supervisor may act on this many failed starts in a row. Each of them takes at least this
-+/// long, as when every start waited for its own reloads, so a short outage does not add up to it.
-+const PACED_STARTS: usize = 4;
-+const PACED_START: Duration = Duration::from_secs(120);
- 
- #[derive(Clone)]
- pub struct NativeBackend {
-@@ -127,6 +131,7 @@ impl Backend for NativeBackend {
+@@ -127,6 +127,7 @@ impl Backend for NativeBackend {
  /// stream. The events outlive restarts of the engine.
  pub fn spawn_engine(
      transport: Arc<dyn Transport>,
@@ -828,27 +840,16 @@ index 70ed27f6..0bf2406e 100644
      ringable: bool,
      devices: DevicePlan,
  ) -> (NativeBackend, mpsc::UnboundedReceiver<EngineEvent>) {
-@@ -144,7 +149,8 @@ pub fn spawn_engine(
+@@ -144,7 +145,7 @@ pub fn spawn_engine(
      tokio::spawn(async move {
          let mut failures = 0usize;
          loop {
 -            match start_once(&transport, ringable).await {
-+            let attempted = tokio::time::Instant::now();
 +            match start_once(&transport, &reloads, ringable).await {
                  Ok((started, mut stream)) => {
                      failures = 0;
                      {
-@@ -166,6 +172,9 @@ pub fn spawn_engine(
-                     eprintln!("web-backend: call engine stopped, restarting");
-                 }
-                 Err(message) => {
-+                    if failures < PACED_STARTS {
-+                        tokio::time::sleep_until(attempted + PACED_START).await;
-+                    }
-                     let delay = START_RETRY_STEPS.get(failures).copied().unwrap_or(START_RETRY_STEADY);
-                     failures += 1;
-                     eprintln!("web-backend: call engine did not start ({message}); retrying in {}s", delay.as_secs());
-@@ -180,14 +189,17 @@ pub fn spawn_engine(
+@@ -180,14 +181,17 @@ pub fn spawn_engine(
  
  async fn start_once(
      transport: &Arc<dyn Transport>,
