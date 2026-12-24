@@ -154,6 +154,7 @@ RUN --mount=type=cache,target=/cargo/registry \
     export CARGO_NET_OFFLINE=true; \
     cargo build --release --locked --offline -p web-backend; \
     install -D -m 755 target/release/web-backend /out/opt/malrunar/rusty-teams/bin/web-backend; \
+    cargo test --release --locked --offline -p session --lib; \
     rm -rf target; \
     ls -l /out/opt/malrunar/rusty-teams/bin/web-backend
 

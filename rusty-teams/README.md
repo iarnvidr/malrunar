@@ -192,8 +192,8 @@ being split off, so read it as the open list, not as a guarantee):
 
 - upstream is fetched by commit id and asserted; the patches of `patches/` (`git diff --binary` of the port
   against that commit, split by area into manifests and docs, the libraries that gain a WebAssembly build,
-  the browser app and shell, and the backend, followed by two smaller changes on top, calls in the single
-  window and the server's snapshot version at start; the port's own `.github/` and build output are not
+  the browser app and shell, and the backend, followed by smaller changes on top: calls in the single
+  window, the server's snapshot version at start, and the backoff of reloads for a missing token; the port's own `.github/` and build output are not
   part of them, and neither is `crates/web-app/dev/fixture.sqlite3`, a binary test database of the port's
   development scripts that no build step reads) are applied in file name order with `git apply`,
   and the resulting git tree must equal `RUSTY_TEAMS_PORT_TREE`, so a patch that no longer applies or changes
@@ -212,6 +212,13 @@ being split off, so read it as the open list, not as a guarantee):
 To change the port, regenerate the patches against the pinned commit, update `RUSTY_TEAMS_PORT_TREE` (the
 build prints the tree it got) and bump `VERSION`.
 
+## Upgrading from `0.10.1-web.3`
+
+- When a token cannot be had, the backend reloads Teams less and less often instead of on every retry: after the
+  first try, the further reloads are shared by all missing tokens and are 4, 8, 16 and then 30 minutes apart.
+  It keeps looking for the token without reloading as often as before. Finding the missing tokens or a relaunch of
+  the managed browser ends the backoff, and so does restarting the backend. Each such reload is one log line.
+
 ## Upgrading from `0.10.1-web.2`
 
 - The page asks the backend for the snapshot version on every load (before: only when its saved copy was over
@@ -227,6 +234,8 @@ build prints the tree it got) and bump `VERSION`.
 - The page is a new bundle with versioned URLs: a reverse proxy that cached `index.html` for long should stop doing so.
 
 ## Tests
+
+The image build runs the unit tests of the patched `session` crate (`cargo test -p session --lib`).
 
 `test/smoke.sh <image-ref>` (run by `scripts/smoke.sh rusty-teams`; it needs a `desktop-base` image):
 the file list and sizes, the licences, the supervisord fragment, `ldd` on the backend inside `desktop-base`,

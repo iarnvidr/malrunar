@@ -1,0 +1,610 @@
+diff --git a/crates/session/src/lib.rs b/crates/session/src/lib.rs
+index 50698590..1d9cb79b 100644
+--- a/crates/session/src/lib.rs
++++ b/crates/session/src/lib.rs
+@@ -10,6 +10,8 @@ pub mod msal_key;
+ mod native;
+ mod page_script;
+ pub mod personal_account;
++#[cfg(not(target_arch = "wasm32"))]
++mod reload_gate;
+ mod request;
+ mod request_count;
+ mod scope;
+@@ -40,6 +42,8 @@ pub use request_count::take_request_counts;
+ pub use scope::{GRAPH, IC3, NestedApp, PRESENCE, SPACES, Scope};
+ pub use config::{DEFAULT_ENDPOINT, SessionConfig, UNSEAL_SCRIPT};
+ #[cfg(not(target_arch = "wasm32"))]
++pub use reload_gate::ReloadGate;
++#[cfg(not(target_arch = "wasm32"))]
+ pub use session::{Session, TabHold};
+ #[cfg(target_arch = "wasm32")]
+ pub use web::{
+diff --git a/crates/session/src/reload_gate.rs b/crates/session/src/reload_gate.rs
+new file mode 100644
+index 00000000..3f481a35
+--- /dev/null
++++ b/crates/session/src/reload_gate.rs
+@@ -0,0 +1,127 @@
++//! How often a missing token may reload the app. One gate serves every session on one browser.
++//!
++//! Each missing token may reload once at once. While any stays missing, all further reloads share
++//! one interval that doubles up to [`LONGEST`]. Looking for a token without reloading is not gated.
++
++use std::collections::HashSet;
++use std::sync::{Arc, Mutex, MutexGuard};
++use std::time::Duration;
++
++use tokio::time::Instant;
++
++pub(crate) const LONGEST: Duration = Duration::from_secs(30 * 60);
++
++#[derive(Default)]
++struct State {
++    /// Tokens a reload was spent on and that have not been found since.
++    missing: HashSet<String>,
++    /// Reloads since nothing was missing.
++    reloads: u32,
++    next: Option<Instant>,
++}
++
++#[derive(Clone, Default)]
++pub struct ReloadGate(Arc<Mutex<State>>);
++
++impl ReloadGate {
++    /// Forgets the backoff: after a sign-in, a browser relaunch or a refresh the user asked for.
++    pub fn reset(&self) {
++        *self.state() = State::default();
++    }
++
++    /// `Some` when the caller may reload for `key` now, with the time until the next such reload.
++    /// `first` is the interval after one reload.
++    pub(crate) fn admit(&self, key: &str, first: Duration) -> Option<Duration> {
++        let mut state = self.state();
++        let now = Instant::now();
++        if state.missing.contains(key) && state.next.is_some_and(|next| now < next) {
++            return None;
++        }
++        let interval = first
++            .saturating_mul(1 << state.reloads.min(16))
++            .min(LONGEST);
++        state.missing.insert(key.to_owned());
++        state.reloads = state.reloads.saturating_add(1);
++        state.next = Some(now + interval);
++        Some(interval)
++    }
++
++    /// The token for `key` turned up. The backoff ends once no token is missing any more: tokens
++    /// that were never missing must not end it, or one permanently missing token never backs off.
++    pub(crate) fn found(&self, key: &str) {
++        let mut state = self.state();
++        if state.missing.remove(key) && state.missing.is_empty() {
++            *state = State::default();
++        }
++    }
++
++    fn state(&self) -> MutexGuard<'_, State> {
++        self.0.lock().expect("reload gate lock")
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use tokio::time::advance;
++
++    use super::*;
++
++    const FIRST: Duration = Duration::from_secs(240);
++
++    /// Asks for `key` every second until it may reload, and says after how long.
++    async fn seconds_until_admitted(gate: &ReloadGate, key: &str) -> u64 {
++        let start = Instant::now();
++        while gate.admit(key, FIRST).is_none() {
++            advance(Duration::from_secs(1)).await;
++        }
++        start.elapsed().as_secs()
++    }
++
++    #[tokio::test(start_paused = true)]
++    async fn the_interval_doubles_up_to_the_cap() {
++        let gate = ReloadGate::default();
++        let mut waits = Vec::new();
++        for _ in 0..7 {
++            waits.push(seconds_until_admitted(&gate, "a").await);
++        }
++        assert_eq!(waits, [0, 240, 480, 960, 1800, 1800, 1800]);
++    }
++
++    #[tokio::test(start_paused = true)]
++    async fn several_missing_tokens_share_one_interval() {
++        let gate = ReloadGate::default();
++        for key in ["a", "b", "c"] {
++            assert!(gate.admit(key, FIRST).is_some(), "the first miss is not delayed");
++        }
++        let start = Instant::now();
++        let mut reloads = 0;
++        while start.elapsed() < Duration::from_secs(10 * 3600) {
++            for key in ["a", "b", "c"] {
++                reloads += u32::from(gate.admit(key, FIRST).is_some());
++            }
++            advance(Duration::from_secs(30)).await;
++        }
++        assert!((19..=21).contains(&reloads), "{reloads} reloads in 10 hours");
++    }
++
++    #[tokio::test(start_paused = true)]
++    async fn a_token_that_was_never_missing_does_not_end_the_backoff() {
++        let gate = ReloadGate::default();
++        assert!(gate.admit("a", FIRST).is_some());
++        gate.found("b");
++        assert!(gate.admit("a", FIRST).is_none());
++    }
++
++    #[tokio::test(start_paused = true)]
++    async fn finding_the_last_missing_token_or_a_reset_ends_the_backoff() {
++        let gate = ReloadGate::default();
++        gate.admit("a", FIRST);
++        gate.admit("b", FIRST);
++        gate.found("b");
++        assert!(gate.admit("a", FIRST).is_none(), "a is still missing");
++        gate.found("a");
++        assert_eq!(gate.admit("a", FIRST), Some(FIRST));
++        gate.clone().reset();
++        assert_eq!(gate.admit("a", FIRST), Some(FIRST));
++    }
++}
+diff --git a/crates/session/src/session.rs b/crates/session/src/session.rs
+index b39bdd96..b0a58b05 100644
+--- a/crates/session/src/session.rs
++++ b/crates/session/src/session.rs
+@@ -13,9 +13,10 @@ pub(crate) use crate::config::{FETCH_SCRIPT, NOT_GRANTED_PREFIX};
+ use crate::error::{Error, Result};
+ use crate::events::TabControl;
+ use crate::native::NativeHttp;
++use crate::reload_gate::ReloadGate;
+ use crate::bridge_wire::{WireRequest, WireResult};
+ use crate::request::{ApiResponse, Method, Outcome, Request};
+-use crate::scope::Scope;
++use crate::scope::{self, Scope};
+ use crate::trace::{self, Phase, RequestTrace, seconds};
+ use crate::transport::{CdpTransport, Transport};
+ use crate::trusted_url::may_carry_credentials;
+@@ -37,8 +38,8 @@ pub struct Session {
+     tabs: Arc<HashMap<App, Mutex<Option<TabControl>>>>,
+     /// How many batches currently retry a 401 and need a forced token refresh.
+     force_refresh: Arc<AtomicUsize>,
+-    /// Scope -> end of the cooldown after a token wait that found nothing.
+-    no_token_until: Arc<std::sync::Mutex<HashMap<String, Instant>>>,
++    /// Limits the reloads for missing tokens.
++    reloads: ReloadGate,
+     /// Scope -> lock held by the one caller that reloads and waits for its token.
+     token_waits: Arc<std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+     native: Option<Arc<NativeHttp>>,
+@@ -66,7 +67,7 @@ impl Session {
+             tabs: Self::page_connections(&config),
+             config,
+             force_refresh: Arc::new(AtomicUsize::new(0)),
+-            no_token_until: Arc::default(),
++            reloads: ReloadGate::default(),
+             token_waits: Arc::default(),
+         })
+     }
+@@ -92,13 +93,18 @@ impl Session {
+         }
+     }
+ 
++    /// Shares the reload backoff with the other sessions on the same browser. Without this a
++    /// session made anew for each retry would start over and reload every time.
++    pub fn with_reload_gate(self, reloads: ReloadGate) -> Session {
++        Session { reloads, ..self }
++    }
++
+     /// The same browser session with tokens for `tenant_id`, e.g. a tenant the account is a guest in.
+     /// Tokens are held apart from the home tenant's, so both can run side by side.
+     pub fn in_tenant(&self, tenant_id: &str) -> Session {
+         Session {
+             native: native_http(&self.config),
+             force_refresh: Arc::new(AtomicUsize::new(0)),
+-            no_token_until: Arc::default(),
+             token_waits: Arc::default(),
+             tenant: Some(tenant_id.to_ascii_lowercase().into()),
+             ..self.clone()
+@@ -272,22 +278,29 @@ impl Session {
+         scope: &Scope,
+         force_refresh: bool,
+     ) -> Result<String> {
+-        if let Some(native) = &self.native {
+-            return native.token_in(self, app, scope, force_refresh).await;
+-        }
+-        match self
+-            .run_with_token(
+-                app,
+-                scope,
+-                crate::native::TOKEN_BODY,
+-                &json!({}),
+-                force_refresh,
+-            )
+-            .await?
+-        {
+-            Value::String(token) => Ok(token),
+-            _ => Err(Error::Cdp("token lookup gave no text".into())),
+-        }
++        let token = if let Some(native) = &self.native {
++            native.token_in(self, app, scope, force_refresh).await?
++        } else {
++            match self
++                .run_with_token(
++                    app,
++                    scope,
++                    crate::native::TOKEN_BODY,
++                    &json!({}),
++                    force_refresh,
++                )
++                .await?
++            {
++                Value::String(token) => token,
++                _ => return Err(Error::Cdp("token lookup gave no text".into())),
++            }
++        };
++        self.reloads.found(&self.token_key(scope));
++        Ok(token)
++    }
++
++    fn token_key(&self, scope: &Scope) -> String {
++        format!("{} {scope}", self.tenant().unwrap_or_default())
+     }
+ 
+     /// Keeps the app tab where it is until the guard drops, e.g. for the length of a call.
+@@ -309,16 +322,16 @@ impl Session {
+         scope: &Scope,
+     ) -> Result<(Vec<ApiResponse>, Path)> {
+         let results = self.find_token_and_run(requests, scope).await?;
+-        self.no_token_until
+-            .lock()
+-            .unwrap()
+-            .remove(&scope.to_string());
++        // Anonymous requests succeed without any token.
++        if requests.iter().any(|request| !request.anonymous) {
++            self.reloads.found(&self.token_key(scope));
++        }
+         Ok(results)
+     }
+ 
+     /// Lets the next request for every scope wait for a token again, e.g. right after sign-in.
+     pub fn end_token_cooldowns(&self) {
+-        self.no_token_until.lock().unwrap().clear();
++        self.reloads.reset();
+     }
+ 
+     async fn find_token_and_run(
+@@ -366,7 +379,7 @@ impl Session {
+                 .as_deref()
+                 .is_some_and(crate::error::is_refusal);
+         if !refused_guest {
+-            // One caller per scope reloads and waits; the rest queue here, then see its result or the cooldown.
++            // One caller per scope reloads and waits; the rest queue here, then see its result or the backoff.
+             let turn = self
+                 .token_waits
+                 .lock()
+@@ -392,13 +405,17 @@ impl Session {
+                     turn
+                 }
+             };
+-            let cooling_down = self
+-                .no_token_until
+-                .lock()
+-                .unwrap()
+-                .get(&scope.to_string())
+-                .is_some_and(|until| Instant::now() < *until);
+-            if !cooling_down {
++            // Counted before the wait, so that a caller dropped during it cannot reload for free.
++            let admitted = self.reloads.admit(
++                &self.token_key(scope),
++                self.config.token_wait + self.config.token_cooldown,
++            );
++            if let Some(interval) = admitted {
++                eprintln!(
++                    "session: reloading Teams for a missing token ({}); if it stays missing, the next reload is in {} s at the earliest",
++                    loggable(scope),
++                    interval.as_secs()
++                );
+                 if let Some(trace) = trace::current() {
+                     trace.set_phase(Phase::TokenReload);
+                 }
+@@ -449,10 +466,6 @@ impl Session {
+                         break;
+                     }
+                 }
+-                self.no_token_until.lock().unwrap().insert(
+-                    scope.to_string(),
+-                    Instant::now() + self.config.token_cooldown,
+-                );
+             }
+         }
+         let diagnosis = self.transport.diagnose().await?;
+@@ -634,6 +647,16 @@ impl Session {
+     }
+ }
+ 
++/// The scope for a log line. Other resources than the fixed ones can name the account's own hosts.
++fn loggable(scope: &Scope) -> String {
++    let fixed = [scope::GRAPH, scope::IC3, scope::PRESENCE, scope::SPACES];
++    if fixed.contains(&scope.resource.as_ref()) {
++        scope.to_string()
++    } else {
++        format!("another resource/{}", scope.name)
++    }
++}
++
+ /// Which way an attempt went out: from Rust or through the app page.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ enum Path {
+@@ -1067,6 +1090,93 @@ mod tests {
+         );
+     }
+ 
++    /// A browser whose tab gives no token until it is signed in; counts the reloads.
++    struct Reloads {
++        tab: Arc<ScriptedTab>,
++        signed_in: std::sync::atomic::AtomicBool,
++        reloads: AtomicUsize,
++    }
++
++    impl Reloads {
++        fn signed_out(answers: Vec<Value>) -> Arc<Self> {
++            Arc::new(Reloads {
++                tab: ScriptedTab::answering(answers),
++                signed_in: Default::default(),
++                reloads: AtomicUsize::new(0),
++            })
++        }
++
++        fn count(&self) -> usize {
++            self.reloads.load(Ordering::SeqCst)
++        }
++    }
++
++    impl Transport for Reloads {
++        fn check(&self) -> BoxFuture<'_, Result<()>> {
++            Box::pin(async { Ok(()) })
++        }
++
++        fn open(&self, app: App, with_events: bool) -> BoxFuture<'_, Result<Option<OpenedTab>>> {
++            if self.signed_in.load(Ordering::SeqCst) {
++                self.tab.open(app, with_events)
++            } else {
++                Box::pin(async { Ok(None) })
++            }
++        }
++
++        fn wake(&self, app: App) -> BoxFuture<'_, Result<()>> {
++            // Every reload wakes every app, so one of them counts it.
++            if app == App::Teams {
++                self.reloads.fetch_add(1, Ordering::SeqCst);
++            }
++            Box::pin(async { Ok(()) })
++        }
++
++        fn diagnose(&self) -> BoxFuture<'_, Result<Diagnosis>> {
++            Box::pin(async { Ok(Diagnosis::default()) })
++        }
++    }
++
++    #[tokio::test(start_paused = true)]
++    async fn new_sessions_on_one_gate_do_not_reload_again() {
++        let browser = Reloads::signed_out(Vec::new());
++        let gate = ReloadGate::default();
++        let started = Instant::now();
++        // As the call engine does: a new session for every retry, 30 s apart, for three hours.
++        while started.elapsed() < Duration::from_secs(3 * 3600) {
++            let session = Session::with_transport(browser.clone(), SessionConfig::default())
++                .await
++                .unwrap()
++                .with_reload_gate(gate.clone());
++            let request = [Request::get("https://graph.microsoft.com/v1.0/me")];
++            assert!(session.batch(&request, &Scope::graph("User.Read")).await.is_err());
++            sleep(Duration::from_secs(30)).await;
++        }
++        assert!((8..=10).contains(&browser.count()), "{} reloads", browser.count());
++    }
++
++    #[tokio::test(start_paused = true)]
++    async fn a_token_found_without_a_reload_ends_the_backoff() {
++        let browser = Reloads::signed_out(vec![page_result(200, None)]);
++        let session = Session::with_transport(browser.clone(), SessionConfig::default())
++            .await
++            .unwrap();
++        let request = [Request::get("https://graph.microsoft.com/v1.0/me")];
++        let scope = Scope::graph("User.Read");
++        assert!(session.batch(&request, &scope).await.is_err());
++        assert!(session.batch(&request, &scope).await.is_err());
++        assert_eq!(browser.count(), 1);
++        browser.signed_in.store(true, Ordering::SeqCst);
++        let asked = Instant::now();
++        assert_eq!(session.batch(&request, &scope).await.unwrap()[0].status, 200);
++        assert_eq!(asked.elapsed(), Duration::ZERO);
++        browser.signed_in.store(false, Ordering::SeqCst);
++        // The tab connection is kept; drop it as a reload does.
++        session.drop_all().await;
++        assert!(session.batch(&request, &scope).await.is_err());
++        assert_eq!(browser.count(), 2);
++    }
++
+     #[test]
+     fn a_refusal_replaces_an_earlier_refresh_error_and_nothing_else_does() {
+         let mut kept = None;
+diff --git a/crates/web-backend/src/bootstrap.rs b/crates/web-backend/src/bootstrap.rs
+index 3dc4d16e..76041ad6 100644
+--- a/crates/web-backend/src/bootstrap.rs
++++ b/crates/web-backend/src/bootstrap.rs
+@@ -14,7 +14,7 @@ use std::sync::Arc;
+ use std::time::Duration;
+ 
+ use browser::{Browser, BrowserEvent, Config, Engine, SignInBrowser, Watchdog, WatchdogConfig};
+-use session::Transport;
++use session::{ReloadGate, Transport};
+ 
+ use crate::config::{BrowserPlan, DEFAULT_FIREFOX_PORT, Launch};
+ 
+@@ -22,6 +22,8 @@ pub struct Started {
+     pub transport: Arc<dyn Transport>,
+     /// The managed browser, when this process launched one.
+     pub browser: Option<Browser>,
++    /// The reload backoff for every session on this browser.
++    pub reloads: ReloadGate,
+ }
+ 
+ /// Points the `browser` crate at this backend's own state. Call once, before any thread starts:
+@@ -90,10 +92,12 @@ pub async fn start(plan: &BrowserPlan) -> Result<Started, String> {
+         BrowserPlan::AttachCdp { endpoint } => Ok(Started {
+             transport: Arc::new(session::CdpTransport::new(endpoint)),
+             browser: None,
++            reloads: ReloadGate::default(),
+         }),
+         BrowserPlan::AttachBidi { port } => Ok(Started {
+             transport: Arc::new(browser::BidiTransport::new(browser::Bidi::new(*port))),
+             browser: None,
++            reloads: ReloadGate::default(),
+         }),
+         BrowserPlan::Launch(launch) => {
+             let browser = managed_browser(launch)?;
+@@ -104,15 +108,16 @@ pub async fn start(plan: &BrowserPlan) -> Result<Started, String> {
+                 .headless()
+                 .await
+                 .map_err(|error| format!("cannot start the headless browser: {error}"))?;
+-            supervise(browser.clone());
++            let reloads = ReloadGate::default();
++            supervise(browser.clone(), reloads.clone());
+             let transport = browser::session_transport(&browser, &endpoint_of(&browser));
+-            Ok(Started { transport, browser: Some(browser) })
++            Ok(Started { transport, browser: Some(browser), reloads })
+         }
+     }
+ }
+ 
+ /// Restarts the browser when it dies or hangs (the watchdog does that) and says what happens.
+-fn supervise(browser: Browser) {
++fn supervise(browser: Browser, reloads: ReloadGate) {
+     let mut watchdog = Watchdog::spawn(browser, WatchdogConfig::default());
+     tokio::spawn(async move {
+         while let Some(event) = watchdog.events.recv().await {
+@@ -123,6 +128,10 @@ fn supervise(browser: Browser) {
+                 BrowserEvent::Hung => eprintln!("web-backend: browser renderer hung, restarting"),
+                 BrowserEvent::Died => eprintln!("web-backend: browser exited, restarting"),
+                 BrowserEvent::Started | BrowserEvent::Restarted => {
++                    // A relaunched browser gets its reloads afresh.
++                    if event == BrowserEvent::Restarted {
++                        reloads.reset();
++                    }
+                     eprintln!("web-backend: browser ready")
+                 }
+             }
+diff --git a/crates/web-backend/src/main.rs b/crates/web-backend/src/main.rs
+index 51ab0159..bb31bfbe 100644
+--- a/crates/web-backend/src/main.rs
++++ b/crates/web-backend/src/main.rs
+@@ -9,7 +9,7 @@
+ use std::sync::{Arc, Mutex};
+ use std::time::Duration;
+ 
+-use session::{Session, SessionConfig, Transport};
++use session::{ReloadGate, Session, SessionConfig, Transport};
+ use web_backend::app::{self, Late};
+ use web_backend::auth::{TOKEN_ENV, Token};
+ use web_backend::bootstrap::{self, Started};
+@@ -146,12 +146,13 @@ async fn bring_up(
+     };
+     let transport: Arc<dyn Transport> = started.transport;
+     *browser_slot.lock().expect("browser lock") = started.browser.clone();
++    let reloads = started.reloads;
+     status.set_transport(transport.clone());
+     status.set_reason("starting");
+     wait = RETRY_FIRST;
+     let session = loop {
+         match Session::with_transport(transport.clone(), SessionConfig::for_app()).await {
+-            Ok(session) => break session,
++            Ok(session) => break session.with_reload_gate(reloads.clone()),
+             Err(error) => {
+                 eprintln!("web-backend: no session on the browser yet: {error}; trying again in {} s", wait.as_secs());
+                 status.set_reason(format!("no session: {error}"));
+@@ -172,7 +173,7 @@ async fn bring_up(
+     let hub = Hub::new(NativeOpener { session: session.clone() });
+     let policy = Policy { devices: options.devices.clone(), guard: options.call_guard.clone() };
+     let routes = if options.calls {
+-        serve_calls(&status, &sessions, &hub, transport.clone(), options.ringable, policy)
++        serve_calls(&status, &sessions, &hub, transport.clone(), reloads, options.ringable, policy)
+     } else {
+         let calls = Bridge::with_policy(NoCalls("calls are switched off (--no-calls)".into()), policy);
+         publish_call_state(&status, &calls);
+@@ -205,11 +206,12 @@ fn serve_calls<O: web_backend::realtime::Opener>(
+     sessions: &SessionApi,
+     hub: &Hub<O>,
+     transport: Arc<dyn Transport>,
++    reloads: ReloadGate,
+     ringable: bool,
+     policy: Policy,
+ ) -> axum::Router {
+     let (backend, engine_events) =
+-        web_backend::native::spawn_engine(transport, ringable, policy.devices.clone());
++        web_backend::native::spawn_engine(transport, reloads, ringable, policy.devices.clone());
+     let calls = Bridge::with_policy(backend, policy);
+     publish_call_state(status, &calls);
+     calls.forward_engine_events(engine_events);
+@@ -224,6 +226,7 @@ fn serve_calls<O: web_backend::realtime::Opener>(
+     sessions: &SessionApi,
+     hub: &Hub<O>,
+     _transport: Arc<dyn Transport>,
++    _reloads: ReloadGate,
+     _ringable: bool,
+     policy: Policy,
+ ) -> axum::Router {
+diff --git a/crates/web-backend/src/native.rs b/crates/web-backend/src/native.rs
+index 70ed27f6..73ce735f 100644
+--- a/crates/web-backend/src/native.rs
++++ b/crates/web-backend/src/native.rs
+@@ -15,7 +15,7 @@ use calling_wire::bridge::StartKind;
+ use calling_wire::control::CallUpdate;
+ use calling_wire::state::{CallState, EndReason};
+ use calling_wire::video_frame::VideoHub;
+-use session::{Session, SessionConfig, Transport};
++use session::{ReloadGate, Session, SessionConfig, Transport};
+ use tokio::sync::{mpsc, watch};
+ 
+ use crate::Backend;
+@@ -127,6 +127,7 @@ impl Backend for NativeBackend {
+ /// stream. The events outlive restarts of the engine.
+ pub fn spawn_engine(
+     transport: Arc<dyn Transport>,
++    reloads: ReloadGate,
+     ringable: bool,
+     devices: DevicePlan,
+ ) -> (NativeBackend, mpsc::UnboundedReceiver<EngineEvent>) {
+@@ -144,7 +145,7 @@ pub fn spawn_engine(
+     tokio::spawn(async move {
+         let mut failures = 0usize;
+         loop {
+-            match start_once(&transport, ringable).await {
++            match start_once(&transport, &reloads, ringable).await {
+                 Ok((started, mut stream)) => {
+                     failures = 0;
+                     {
+@@ -180,14 +181,17 @@ pub fn spawn_engine(
+ 
+ async fn start_once(
+     transport: &Arc<dyn Transport>,
++    reloads: &ReloadGate,
+     ringable: bool,
+ ) -> Result<(CallEngine, mpsc::UnboundedReceiver<EngineEvent>), String> {
+     let session = Session::with_transport(transport.clone(), SessionConfig::for_app())
+         .await
+-        .map_err(|error| error.to_string())?;
++        .map_err(|error| error.to_string())?
++        .with_reload_gate(reloads.clone());
+     let poll_session = Session::with_transport(transport.clone(), SessionConfig::for_app())
+         .await
+-        .map_err(|error| error.to_string())?;
++        .map_err(|error| error.to_string())?
++        .with_reload_gate(reloads.clone());
+     let config = EngineConfig { ringable, wait_for_background: true, ..EngineConfig::default() };
+     CallEngine::start(session, poll_session, config).await.map_err(|error| error.to_string())
+ }
