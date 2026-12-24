@@ -193,7 +193,7 @@ being split off, so read it as the open list, not as a guarantee):
 - upstream is fetched by commit id and asserted; the patches of `patches/` (`git diff --binary` of the port
   against that commit, split by area into manifests and docs, the libraries that gain a WebAssembly build,
   the browser app and shell, and the backend, followed by smaller changes on top: calls in the single
-  window, the server's snapshot version at start, and the backoff of reloads for a missing token; the port's own `.github/` and build output are not
+  window, the server's snapshot version at start, the backoff of reloads for a missing token, and a stop that keeps the key of the token cache; the port's own `.github/` and build output are not
   part of them, and neither is `crates/web-app/dev/fixture.sqlite3`, a binary test database of the port's
   development scripts that no build step reads) are applied in file name order with `git apply`,
   and the resulting git tree must equal `RUSTY_TEAMS_PORT_TREE`, so a patch that no longer applies or changes
@@ -211,6 +211,13 @@ being split off, so read it as the open list, not as a guarantee):
 
 To change the port, regenerate the patches against the pinned commit, update `RUSTY_TEAMS_PORT_TREE` (the
 build prints the tree it got) and bump `VERSION`.
+
+## Upgrading from `0.10.1-web.4`
+
+- SIGTERM, which supervisors send, now stops the backend the way SIGINT did: it closes its browser first, and no
+  longer waits for open event streams, which never end on their own.
+- The expiry of the token cache key is renewed every minute instead of once per start, so the key of a relaunched
+  browser or of a new sign-in survives the next stop too.
 
 ## Upgrading from `0.10.1-web.3`
 
@@ -236,7 +243,8 @@ build prints the tree it got) and bump `VERSION`.
 
 ## Tests
 
-The image build runs the unit tests of the patched `session` crate (`cargo test -p session --lib`).
+The image build runs the unit tests of the patched `session` crate (`cargo test -p session --lib`) and those of the
+backend for stopping and for keeping the key (`cargo test -p web-backend --lib`, filtered).
 
 `test/smoke.sh <image-ref>` (run by `scripts/smoke.sh rusty-teams`; it needs a `desktop-base` image):
 the file list and sizes, the licences, the supervisord fragment, `ldd` on the backend inside `desktop-base`,
