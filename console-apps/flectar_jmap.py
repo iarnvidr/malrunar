@@ -9,7 +9,7 @@ directory, loads the saved state and starts the background threads, once.
 The aiohttp layer in flectar.py calls the plain functions at the bottom
 (session, handle, upload, download, wait_for_change, add/remove_listener).
 """
-import base64, concurrent.futures, os, email, email.policy, hashlib, json, queue, re, sys, threading, time
+import base64, collections, collections.abc, concurrent.futures, os, email, email.policy, hashlib, json, queue, re, sys, threading, time
 from pathlib import Path
 import urllib.error, urllib.parse, urllib.request
 from email.message import EmailMessage
@@ -28,7 +28,53 @@ POOL = concurrent.futures.ThreadPoolExecutor(max_workers=2)   # background body 
 INTERACTIVE = [0]   # opened-message requests in flight; prefetch yields to them
 
 LISTS = {}      # email id -> list item
-DETAILS = {}    # email id -> detail
+DETAILS_BYTES = 32 << 20    # about this much memory for remembered bodies; an evicted one is read again (detail())
+
+
+def approx_bytes(value):
+    """The memory a decoded JSON value takes, roughly (shared objects are counted every time)."""
+    size = sys.getsizeof(value)
+    if isinstance(value, dict):
+        size += sum(approx_bytes(k) + approx_bytes(v) for k, v in value.items())
+    elif isinstance(value, list):
+        size += sum(map(approx_bytes, value))
+    return size
+
+
+class SizedLRU(collections.abc.MutableMapping):
+    """A dict holding at most `limit` bytes (approx_bytes of keys and values): the least recently used
+    entries go first, and a value above the limit is not kept at all. The caller does the locking."""
+
+    def __init__(self, limit):
+        self.limit, self.size = limit, 0
+        self.data = collections.OrderedDict()     # key -> (value, bytes), least recently used first
+
+    def __getitem__(self, key):
+        value = self.data[key][0]
+        self.data.move_to_end(key)
+        return value
+
+    def __setitem__(self, key, value):
+        self.pop(key, None)
+        size = approx_bytes(key) + approx_bytes(value)
+        if size > self.limit:
+            return
+        self.data[key] = (value, size)
+        self.size += size
+        while self.size > self.limit:
+            self.size -= self.data.popitem(last=False)[1][1]
+
+    def __delitem__(self, key):
+        self.size -= self.data.pop(key)[1]
+
+    def __iter__(self):
+        return iter(list(self.data))     # a copy: reading an entry reorders the data
+
+    def __len__(self):
+        return len(self.data)
+
+
+DETAILS = SizedLRU(DETAILS_BYTES)    # email id -> detail
 BLOBS = {}      # blob id -> bytes (uploads)
 DRAFT_MIDS = {}  # Message-ID (no brackets) -> email id of a draft held here
 IMPORTS = {}    # imported email id -> dict(blob, mailbox, keywords)
@@ -360,8 +406,9 @@ def detail(eid):
     """A message with its body: remembered in this process, else from the mirror's copy, and only
     then from the mail client (whose answer the mirror keeps for the next time)."""
     with LOCK:
-        if eid in DETAILS:
-            return DETAILS[eid]
+        d = DETAILS.get(eid)
+    if d is not None:
+        return d
     folder, msgid = split_email_id(eid)
     d = MIRROR.body(folder, msgid) if MIRROR is not None else None
     if d is not None and d.get("hasHtml") and not d.get("document"):
@@ -442,7 +489,7 @@ def import_object(eid):
 def full_object(eid, props, args):
     if eid in IMPORTS:
         return import_object(eid)
-    item = None
+    item = d = None
     if MIRROR is not None:
         # The mirror is newer than anything remembered from an earlier list.
         folder, msgid = split_email_id(eid)
@@ -470,7 +517,7 @@ def full_object(eid, props, args):
     need_detail = bool(set(props) & {"bodyValues", "textBody", "htmlBody", "attachments", "bodyStructure"}) \
         or any(args.get(k) for k in ("fetchTextBodyValues", "fetchHTMLBodyValues", "fetchAllBodyValues"))
     if need_detail:
-        d = detail(eid)
+        d = d or detail(eid)
         values, text_body, html_body, attachments = body_parts(eid, d)
         obj["cc"] = d.get("cc") or None
         obj["replyTo"] = d.get("replyTo") or None
