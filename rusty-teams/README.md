@@ -193,7 +193,7 @@ being split off, so read it as the open list, not as a guarantee):
 - upstream is fetched by commit id and asserted; the patches of `patches/` (`git diff --binary` of the port
   against that commit, split by area into manifests and docs, the libraries that gain a WebAssembly build,
   the browser app and shell, and the backend, followed by smaller changes on top: calls in the single
-  window, the server's snapshot version at start, the backoff of reloads for a missing token, a stop that keeps the key of the token cache, the push registration in the call state, and the channels in each full mirror pass; the port's own `.github/` and build output are not
+  window, the server's snapshot version at start, the backoff of reloads for a missing token, a stop that keeps the key of the token cache, the push registration in the call state, the channels in each full mirror pass, and the call token in the call state; the port's own `.github/` and build output are not
   part of them, and neither is `crates/web-app/dev/fixture.sqlite3`, a binary test database of the port's
   development scripts that no build step reads) are applied in file name order with `git apply`,
   and the resulting git tree must equal `RUSTY_TEAMS_PORT_TREE`, so a patch that no longer applies or changes
