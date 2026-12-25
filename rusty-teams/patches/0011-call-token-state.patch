@@ -1,0 +1,257 @@
+diff --git a/crates/calling/src/engine.rs b/crates/calling/src/engine.rs
+index b93f53be..036861b3 100644
+--- a/crates/calling/src/engine.rs
++++ b/crates/calling/src/engine.rs
+@@ -396,6 +396,11 @@ impl CallEngine {
+         self.inner.liveness.push_state()
+     }
+ 
++    /// The token calls are answered and registered with, as far as the engine holds it.
++    pub fn call_token(&self) -> session::HeldState {
++        self.inner.session.held_token(&crate::relay::ic3_scope())
++    }
++
+     pub fn session(&self) -> Session {
+         self.inner.session.clone()
+     }
+diff --git a/crates/session/src/lib.rs b/crates/session/src/lib.rs
+index 1d9cb79b..0ce11692 100644
+--- a/crates/session/src/lib.rs
++++ b/crates/session/src/lib.rs
+@@ -32,7 +32,7 @@ pub use app::{App, MCAS_SUFFIX, Target, find_app_tab, has_login_tab, is_login_ur
+ pub use error::{Error, Result};
+ pub use events::{TabChannel, TabCommand, TabControl, TabEvent, TabEvents};
+ #[cfg(not(target_arch = "wasm32"))]
+-pub use native::ensure_crypto_provider;
++pub use native::{HeldState, ensure_crypto_provider};
+ pub use page_script::token_acquirer_script;
+ pub use personal_account::is_consumer_token_refused;
+ pub use request::{
+diff --git a/crates/session/src/native.rs b/crates/session/src/native.rs
+index de945abd..41a96bb6 100644
+--- a/crates/session/src/native.rs
++++ b/crates/session/src/native.rs
+@@ -35,6 +35,16 @@ impl TokenKey {
+     }
+ }
+ 
++/// What is known of a scope's token without asking for one.
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
++pub struct HeldState {
++    /// `Some(true)`: a usable token is held. `Some(false)`: none is, and the last lookup failed.
++    /// `None`: not known, e.g. it ran out and nobody has asked since.
++    pub usable: Option<bool>,
++    /// Unix seconds at which the held token runs out.
++    pub expires_at: Option<u64>,
++}
++
+ struct HeldToken {
+     app: App,
+     token: String,
+@@ -90,6 +100,22 @@ impl NativeHttp {
+         (fresh && Instant::now() < held.usable_until).then(|| (held.app, held.token.clone()))
+     }
+ 
++    /// Reads what is held: no lookup, so no page script and no reload.
++    pub(crate) fn state(&self, scope: &Scope) -> HeldState {
++        let key = TokenKey::of(scope);
++        let (mut usable, expires_at) = match self.tokens.lock().expect("token lock").get(&key) {
++            Some(held) => (
++                (Instant::now() < held.usable_until).then_some(true),
++                expires_at(&held.token),
++            ),
++            None => (None, None),
++        };
++        if usable.is_none() && self.failed.lock().expect("failure lock").contains_key(&key) {
++            usable = Some(false);
++        }
++        HeldState { usable, expires_at }
++    }
++
+     fn keep(&self, scope: &Scope, app: App, token: &str, margin: Duration, forced: bool) {
+         let Some(usable_until) = usable_until(token, margin) else {
+             return;
+@@ -492,6 +518,31 @@ mod tests {
+         assert!(usable_until("not-a-jwt", Duration::from_secs(120)).is_none());
+     }
+ 
++    #[tokio::test]
++    async fn the_held_state_tells_a_token_from_a_failed_lookup_without_looking_up() {
++        let native = NativeHttp::new(Duration::from_secs(5), 1).unwrap();
++        let scope = Scope::graph("User.Read");
++        let margin = Duration::from_secs(120);
++        assert_eq!(native.state(&scope), HeldState::default());
++
++        let exp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() + 3600;
++        let token = token_expiring_at(exp);
++        native
++            .single_flight(&scope, false, margin, || async { Ok::<_, ()>((App::Teams, token.clone())) }, || ())
++            .await
++            .unwrap();
++        let held = HeldState { usable: Some(true), expires_at: Some(exp) };
++        assert_eq!(native.state(&scope), held);
++
++        // A refused refresh leaves a token that still works in place.
++        let refused = || async { Err::<(App, String), ()>(()) };
++        native.single_flight(&scope, true, margin, refused, || ()).await.unwrap_err();
++        assert_eq!(native.state(&scope), held);
++
++        native.forget(&scope);
++        assert_eq!(native.state(&scope), HeldState { usable: Some(false), expires_at: None });
++    }
++
+     #[tokio::test]
+     async fn a_bodyless_delete_says_its_length_is_zero() {
+         use tokio::io::{AsyncReadExt, AsyncWriteExt};
+diff --git a/crates/session/src/session.rs b/crates/session/src/session.rs
+index ff1f4f31..7ec9bd33 100644
+--- a/crates/session/src/session.rs
++++ b/crates/session/src/session.rs
+@@ -93,6 +93,11 @@ impl Session {
+         }
+     }
+ 
++    /// What this session holds of `scope`'s token. Never asks the page, so it is safe to poll.
++    pub fn held_token(&self, scope: &Scope) -> crate::native::HeldState {
++        self.native.as_ref().map(|native| native.state(scope)).unwrap_or_default()
++    }
++
+     /// Shares the reload backoff with the other sessions on the same browser. Without this a
+     /// session made anew for each retry would start over and reload every time.
+     pub fn with_reload_gate(self, reloads: ReloadGate) -> Session {
+diff --git a/crates/web-backend/src/lib.rs b/crates/web-backend/src/lib.rs
+index 4aeded49..d7c1269f 100644
+--- a/crates/web-backend/src/lib.rs
++++ b/crates/web-backend/src/lib.rs
+@@ -123,6 +123,10 @@ pub trait Backend: Clone + Send + Sync + 'static {
+     fn push_state(&self) -> Option<PushBody> {
+         None
+     }
++    /// The engine's call token (`callToken` of `/bridge/call/state`); `None` without an engine.
++    fn call_token(&self) -> Option<CallTokenBody> {
++        None
++    }
+ }
+ 
+ /// Receives the frames the UI never sees over the bridge, for the console to fetch.
+@@ -244,6 +248,7 @@ impl<B: Backend> Bridge<B> {
+             engine: self.inner.backend.ready(),
+             calls: ids.into_iter().map(|id| describe(&calls[&id], id, &self.inner.policy)).collect(),
+             push: self.inner.backend.push_state(),
++            call_token: self.inner.backend.call_token(),
+         }
+     }
+ 
+@@ -549,6 +554,19 @@ pub struct CallStateBody {
+     /// Left out without an engine.
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub push: Option<PushBody>,
++    /// Left out without an engine.
++    #[serde(rename = "callToken", skip_serializing_if = "Option::is_none")]
++    pub call_token: Option<CallTokenBody>,
++}
++
++/// Whether the engine holds a token to answer and register calls with.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
++#[serde(rename_all = "camelCase")]
++pub struct CallTokenBody {
++    /// `false`: none is held and the last lookup failed. `null`: not known.
++    pub valid: Option<bool>,
++    /// Unix seconds at which the held token runs out.
++    pub expires_at: Option<u64>,
+ }
+ 
+ /// Whether Teams can push calls to the engine.
+@@ -564,7 +582,7 @@ pub struct PushBody {
+ impl CallStateBody {
+     /// What a backend without an engine (or before the session) answers.
+     pub fn none() -> Self {
+-        CallStateBody { engine: false, calls: Vec::new(), push: None }
++        CallStateBody { engine: false, calls: Vec::new(), push: None, call_token: None }
+     }
+ }
+ 
+diff --git a/crates/web-backend/src/native.rs b/crates/web-backend/src/native.rs
+index c540a6a8..107585f2 100644
+--- a/crates/web-backend/src/native.rs
++++ b/crates/web-backend/src/native.rs
+@@ -18,7 +18,7 @@ use calling_wire::video_frame::VideoHub;
+ use session::{ReloadGate, Session, SessionConfig, Transport};
+ use tokio::sync::{mpsc, watch};
+ 
+-use crate::{Backend, PushBody};
++use crate::{Backend, CallTokenBody, PushBody};
+ use crate::devices::DevicePlan;
+ 
+ const START_RETRY_STEPS: [Duration; 3] =
+@@ -125,6 +125,11 @@ impl Backend for NativeBackend {
+         let state = self.engine()?.push_state()?;
+         Some(PushBody { connected: state.connected, registered_at: state.registered_at })
+     }
++
++    fn call_token(&self) -> Option<CallTokenBody> {
++        let state = self.engine()?.call_token();
++        Some(CallTokenBody { valid: state.usable, expires_at: state.expires_at })
++    }
+ }
+ 
+ /// Starts the engine in the background on two sessions over `transport` (the pair the launcher
+diff --git a/crates/web-backend/src/tests.rs b/crates/web-backend/src/tests.rs
+index 9dcfbafb..502fd70f 100644
+--- a/crates/web-backend/src/tests.rs
++++ b/crates/web-backend/src/tests.rs
+@@ -11,6 +11,7 @@ struct Fake {
+     started: Arc<Mutex<Vec<(CallSpec, StartKind)>>>,
+     far_ends: Arc<Mutex<Vec<FarEnd>>>,
+     push: Option<PushBody>,
++    call_token: Option<CallTokenBody>,
+ }
+ 
+ struct FarEnd {
+@@ -54,6 +55,9 @@ impl Backend for Fake {
+     fn push_state(&self) -> Option<PushBody> {
+         self.push
+     }
++    fn call_token(&self) -> Option<CallTokenBody> {
++        self.call_token
++    }
+ }
+ 
+ async fn post(bridge: &Bridge<Fake>, content_type: &str, body: String) -> (StatusCode, String) {
+@@ -532,3 +536,12 @@ fn call_state_tells_the_push_registration_and_leaves_it_out_without_an_engine()
+     let none = serde_json::to_value(crate::CallStateBody::none()).unwrap();
+     assert_eq!(none, serde_json::json!({"engine": false, "calls": []}));
+ }
++
++#[test]
++fn call_state_tells_the_call_token_and_leaves_it_out_without_an_engine() {
++    let call_token = Some(CallTokenBody { valid: Some(false), expires_at: Some(100) });
++    let body = serde_json::to_value(Bridge::new(Fake { call_token, ..Fake::default() }).call_state()).unwrap();
++    assert_eq!(body["callToken"], serde_json::json!({"valid": false, "expiresAt": 100}));
++    let none = serde_json::to_value(crate::CallStateBody::none()).unwrap();
++    assert!(none.get("callToken").is_none());
++}
+diff --git a/docs/web-backend.md b/docs/web-backend.md
+index b26b1eb0..04a74e84 100644
+--- a/docs/web-backend.md
++++ b/docs/web-backend.md
+@@ -138,13 +138,18 @@ id, and leaves the ring ringing on the engine (the user can try again; it is not
+                "audio": { "input": "OBS Virtual Mic", "output": "Call Out",
+                           "inputId": "obs_virtual_mic", "outputId": "call_out", "listenOnly": false },
+                "video": [ { "stream": "4/screen", "kind": "screen" } ] } ],
+-  "push": { "connected": true, "registeredAt": 1798799000 } }
++  "push": { "connected": true, "registeredAt": 1798799000 },
++  "callToken": { "valid": true, "expiresAt": 1798880000 } }
+ ```
+ 
+ `push` says whether Teams can deliver calls: `connected` while the push socket is open and registered,
+ `registeredAt` the Unix time of the last registration the registrar accepted (renewed every 40 minutes,
+ valid for an hour; `null` before the first). It is left out without an engine.
+ 
++`callToken` says whether the engine holds the token calls are answered and registered with. It only reads what
++is held and never asks the page: `valid` is `false` when none is held and the last lookup failed, and `null`
++when that is not known. `expiresAt` is the held token's Unix expiry. It is left out without an engine.
++
+ * `engine`: the call engine is up. Without a session, without an engine (`--no-calls`, a build without the
+   `engine` feature) or while it starts: `{"engine":false,"calls":[]}`.
+ * `id`: the call id the UI chose (a string). `state`: `ringing` (an outgoing call the other side's phone

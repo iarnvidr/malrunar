@@ -94,6 +94,8 @@ ls -d "$work"/out/licenses/crates/gpui-pre-* >/dev/null || fail 'the licence of 
 grep -q 'gpui' "$work/out/THIRD-PARTY.txt" || fail 'THIRD-PARTY.txt does not list the vendored code'
 test -z "$(docker image inspect --format '{{range .Config.Entrypoint}}{{.}}{{end}}' "$image")" || fail 'component image sets an entrypoint'
 bash -n "$work/out/bin/start"; bash -n "$work/out/bin/sign-in"; bash -n "$work/out/lib/common.sh"
+PAGE="$work/out/web/index.html" node --test "$here/open-chat.test.mjs" || fail 'the page does not handle the open-chat message'
+
 echo "layout:"
 (cd "$work/out" && ls -l bin web && du -sh . web licenses && wc -l THIRD-PARTY.txt)
 

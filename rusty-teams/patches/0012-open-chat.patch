@@ -1,0 +1,124 @@
+diff --git a/crates/app/src/web_entry.rs b/crates/app/src/web_entry.rs
+index 62143e57..f0978e99 100644
+--- a/crates/app/src/web_entry.rs
++++ b/crates/app/src/web_entry.rs
+@@ -13,7 +13,7 @@ use app_base::user_activity;
+ use gpui_kit::*;
+ 
+ use crate::account_session::AccountSession;
+-use crate::app_state::AppState;
++use crate::app_state::{AppState, selection_for_or_store};
+ use crate::views::shell::{Startup, bind_keys};
+ use crate::{
+     Arguments, active_appearance, active_locale, loaded_orgs, main_window, main_window_options,
+@@ -25,6 +25,8 @@ thread_local! {
+     /// The running app and its main window, once `run` has set them up. The page's calls
+     /// (`show_view`, `add_emoji_font`) reach the app through this.
+     static LIVE: RefCell<Option<(AsyncApp, AnyWindowHandle)>> = const { RefCell::new(None) };
++    /// The signed-in account's state, for `open_chat`.
++    static STATE: RefCell<Option<Entity<AppState>>> = const { RefCell::new(None) };
+     static PENDING_VIEW: RefCell<Option<String>> = const { RefCell::new(None) };
+     static PENDING_EMOJI: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+     static SAVED: RefCell<HashMap<String, u64>> = RefCell::new(HashMap::new());
+@@ -115,6 +117,29 @@ pub fn show_view(view: &str) {
+     });
+ }
+ 
++/// Opens the conversation `id`, as a click on its notification does. Answers `"opened"`, `"unknown"` (not among
++/// this account's conversations), `"busy"` (a call, or the screen before one, is up: nothing is changed) or
++/// `"starting"`. Ringing calls are not touched.
++pub fn open_chat(id: &str) -> &'static str {
++    let live = LIVE.with(|live| live.borrow().clone());
++    let state = STATE.with(|state| state.borrow().clone());
++    let (Some((app, window)), Some(state)) = (live, state) else {
++        return "starting";
++    };
++    app.update(|cx| {
++        let current = state.read(cx);
++        if current.prejoin.is_some() || current.call.is_some() {
++            return "busy";
++        }
++        let Some(selection) = selection_for_or_store(&current.sidebar, &current.store, id) else {
++            return "unknown";
++        };
++        let _ = window.update(cx, |_, window, cx| apply_view("chat", window, cx));
++        state.update(cx, |state, cx| state.select(selection, cx));
++        "opened"
++    })
++}
++
+ fn apply_view(view: &str, window: &mut Window, cx: &mut App) {
+     use crate::views::shortcuts::{OpenCalendar, OpenCallsTab, OpenChatsTab};
+     let action: Option<Box<dyn Action>> = match view {
+@@ -186,6 +211,7 @@ pub fn start(ready: impl FnOnce() + 'static) {
+                 events = session.connect(&mut state);
+                 state
+             });
++            STATE.with(|slot| *slot.borrow_mut() = Some(state.clone()));
+             crate::views::shell::install_globals(&state, user_input, cx);
+             // WASM-TODO: local MCP agents (`agent_api`, `agents::install`, `agent_direct`) serve
+             // other programs on this machine through sockets; a page has none, so they stay off.
+diff --git a/crates/web-app/index.html b/crates/web-app/index.html
+index a06ed2cd..3e6e75d3 100644
+--- a/crates/web-app/index.html
++++ b/crates/web-app/index.html
+@@ -90,7 +90,7 @@ html,body{margin:0;height:100%;overflow:hidden;background:#0f0f10}
+ })();
+ </script>
+ <script type="module">
+-import init, { restore_snapshot, open_app, store_changes, take_snapshot, show_view, add_emoji_font, home_database_name, seed_database } from "./web_app.js?v=__BUNDLE_V__";
++import init, { restore_snapshot, open_app, store_changes, take_snapshot, show_view, open_chat, add_emoji_font, home_database_name, seed_database } from "./web_app.js?v=__BUNDLE_V__";
+ 
+ // Everything the page fetches is same-origin and relative to this file: no CDN, no third party.
+ const embedded = window.parent !== window;
+@@ -124,6 +124,25 @@ addEventListener('message', event => {
+   if (started) show_view(String(event.data.view)); else wanted = String(event.data.view);
+ });
+ 
++// open-chat: begin
++// The host page can ask for one conversation. Only the window that embeds this page, from this page's own origin,
++// is heard. The answer repeats the request number: "opened", "unknown", "busy" (a call is up) or "starting".
++let chatAsked = null;
++function answerChat() {
++  if (!chatAsked) return;
++  const { request, id } = chatAsked;
++  chatAsked = null;
++  parent.postMessage({ type: 'rusty-teams-chat', request, result: open_chat(id) }, location.origin);
++}
++addEventListener('message', event => {
++  if (!embedded || event.origin !== location.origin || event.source !== parent) return;
++  const { type, request, id } = event.data ?? {};
++  if (type !== 'rusty-teams-open-chat' || typeof id !== 'string' || !id || id.length > 512) return;
++  chatAsked = { request, id };
++  if (window.__rtReady) answerChat();
++});
++// open-chat: end
++
+ // The local database (`cache.sqlite3`) lives in memory in the page. It is kept in IndexedDB: put
+ // back before the app starts, saved a moment after writes settle and when the page is hidden.
+ // `?fresh` starts from an empty profile (and forgets the saved one).
+@@ -232,6 +251,7 @@ function ready() {
+   const skeleton = document.getElementById('rt-skeleton');
+   if (skeleton) { skeleton.classList.add('done'); setTimeout(() => skeleton.remove(), 250); }
+   if (embedded) parent.postMessage({ type: 'rusty-teams-ready' }, location.origin);
++  answerChat();
+ }
+ 
+ window.__rtTimes = {};
+diff --git a/crates/web-app/src/lib.rs b/crates/web-app/src/lib.rs
+index a7b97b19..2a5212f9 100644
+--- a/crates/web-app/src/lib.rs
++++ b/crates/web-app/src/lib.rs
+@@ -68,6 +68,12 @@ pub fn show_view(view: &str) {
+     app::web_entry::show_view(view);
+ }
+ 
++/// Opens one conversation: `"opened"`, `"unknown"`, `"busy"` (a call is up) or `"starting"`.
++#[wasm_bindgen]
++pub fn open_chat(id: &str) -> String {
++    app::web_entry::open_chat(id).to_owned()
++}
++
+ /// Adds the colour emoji face, fetched by the page after start.
+ #[wasm_bindgen]
+ pub fn add_emoji_font(bytes: Vec<u8>) {

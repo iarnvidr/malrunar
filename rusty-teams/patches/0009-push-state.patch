@@ -1,0 +1,281 @@
+diff --git a/crates/calling/src/engine.rs b/crates/calling/src/engine.rs
+index 582be095..b93f53be 100644
+--- a/crates/calling/src/engine.rs
++++ b/crates/calling/src/engine.rs
+@@ -391,6 +391,11 @@ impl CallEngine {
+         Ok((engine, event_receiver))
+     }
+ 
++    /// Whether Teams can push calls to this engine.
++    pub fn push_state(&self) -> Option<chatsvc::PushState> {
++        self.inner.liveness.push_state()
++    }
++
+     pub fn session(&self) -> Session {
+         self.inner.session.clone()
+     }
+diff --git a/crates/chatsvc/src/lib.rs b/crates/chatsvc/src/lib.rs
+index 5f4fc42a..a2b81ddb 100644
+--- a/crates/chatsvc/src/lib.rs
++++ b/crates/chatsvc/src/lib.rs
+@@ -140,7 +140,7 @@ pub use reactions::{
+ pub use read_horizon::ReadHorizon;
+ pub use realtime::{
+     CallbackReplier, Confirmed, EventKind, InstanceNames, Liveness, MessageEvent, PresenceUpdate,
+-    Realtime, RealtimeConfig, RealtimeEvent, StatusEvent, StatusKind, TrouterCallback,
++    PushState, Realtime, RealtimeConfig, RealtimeEvent, StatusEvent, StatusKind, TrouterCallback,
+     TrouterEndpoint, TypingEvent,
+ };
+ pub use recap::{
+diff --git a/crates/chatsvc/src/realtime/liveness.rs b/crates/chatsvc/src/realtime/liveness.rs
+index 5f0e2db9..cc98c6b1 100644
+--- a/crates/chatsvc/src/realtime/liveness.rs
++++ b/crates/chatsvc/src/realtime/liveness.rs
+@@ -5,7 +5,7 @@
+ //! hears back. `confirm` asks the socket to prove itself now: a frame that arrives proves it, a
+ //! ping that gets no answer makes it reconnect, and the new connection proves itself.
+ 
+-use std::sync::Arc;
++use std::sync::{Arc, Mutex};
+ use std::time::Duration;
+ 
+ use tokio::sync::{Notify, watch};
+@@ -34,6 +34,16 @@ struct Proof {
+ struct Shared {
+     probe: Notify,
+     proof: watch::Sender<Proof>,
++    push: Mutex<PushState>,
++}
++
++/// Whether Teams can push to this client.
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
++pub struct PushState {
++    /// The socket is open and has been registered.
++    pub connected: bool,
++    /// Unix seconds of the last registration the registrar accepted.
++    pub registered_at: Option<i64>,
+ }
+ 
+ /// A handle to check one Trouter connection; cheap to clone.
+@@ -48,10 +58,32 @@ impl Liveness {
+             shared: Some(Arc::new(Shared {
+                 probe: Notify::new(),
+                 proof: watch::channel(Proof::default()).0,
++                push: Mutex::default(),
+             })),
+         }
+     }
+ 
++    /// The state of the push registration; `None` for a client that does not track it.
++    pub fn push_state(&self) -> Option<PushState> {
++        self.shared.as_ref().map(|shared| *shared.push.lock().expect("push lock"))
++    }
++
++    /// The registrar accepted a registration at `unix_seconds`.
++    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
++    pub(super) fn registered(&self, unix_seconds: i64) {
++        if let Some(shared) = &self.shared {
++            shared.push.lock().expect("push lock").registered_at = Some(unix_seconds);
++        }
++    }
++
++    /// A registered socket came up, or the socket was lost.
++    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
++    pub(super) fn set_connected(&self, connected: bool) {
++        if let Some(shared) = &self.shared {
++            shared.push.lock().expect("push lock").connected = connected;
++        }
++    }
++
+     /// Asks the socket to prove it delivers, and waits up to `wait` for the answer.
+     pub async fn confirm(&self, wait: Duration) -> Confirmed {
+         let Some(shared) = &self.shared else {
+@@ -96,6 +128,17 @@ impl Liveness {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn a_loss_keeps_the_time_of_the_last_registration() {
++        let liveness = Liveness::checked();
++        assert_eq!(liveness.push_state(), Some(PushState::default()));
++        liveness.registered(100);
++        liveness.set_connected(true);
++        liveness.set_connected(false);
++        assert_eq!(liveness.push_state(), Some(PushState { connected: false, registered_at: Some(100) }));
++        assert_eq!(Liveness::default().push_state(), None);
++    }
++
+     #[tokio::test]
+     async fn an_answer_after_the_question_confirms_the_socket() {
+         let liveness = Liveness::checked();
+diff --git a/crates/chatsvc/src/realtime/mod.rs b/crates/chatsvc/src/realtime/mod.rs
+index c1938df6..f28a7b28 100644
+--- a/crates/chatsvc/src/realtime/mod.rs
++++ b/crates/chatsvc/src/realtime/mod.rs
+@@ -32,7 +32,7 @@ pub use event::{
+     TrouterEndpoint, TypingEvent, decode_payload,
+ };
+ pub use host::{DEFAULT_TROUTER_HOST, PERSONAL_TROUTER_HOST, is_trouter_host};
+-pub use liveness::{Confirmed, Liveness};
++pub use liveness::{Confirmed, Liveness, PushState};
+ 
+ use crate::error::Result;
+ #[cfg(not(target_arch = "wasm32"))]
+diff --git a/crates/chatsvc/src/realtime/native.rs b/crates/chatsvc/src/realtime/native.rs
+index d7364d4b..1f7abc12 100644
+--- a/crates/chatsvc/src/realtime/native.rs
++++ b/crates/chatsvc/src/realtime/native.rs
+@@ -419,6 +419,7 @@ impl NativeTrouter {
+                     reason: "not_connected",
+                 },
+             };
++            self.liveness.set_connected(false);
+             match ended {
+                 Ended::Stopped(done) => {
+                     self.unregister().await;
+@@ -644,6 +645,7 @@ impl NativeTrouter {
+                             return false;
+                         }
+                         connection.ready = true;
++                        self.liveness.set_connected(true);
+                         self.retry = 0;
+                         self.transmit_activity(connection, false).await;
+                         let endpoint = json!({"channel": "endpoint", "endpointId": self.endpoint_id, "trouterUri": format!("{}/unifiedPresenceService", self.surl)});
+@@ -804,6 +806,7 @@ impl NativeTrouter {
+         match self.session.send(request, &ic3_scope()).await {
+             Ok(_) => {
+                 self.registered_at = Some(Instant::now());
++                self.liveness.registered(now_ms() / 1000);
+                 Ok(())
+             }
+             Err(session::Error::Api { status, .. }) => {
+diff --git a/crates/web-backend/src/lib.rs b/crates/web-backend/src/lib.rs
+index 4b99ba46..4aeded49 100644
+--- a/crates/web-backend/src/lib.rs
++++ b/crates/web-backend/src/lib.rs
+@@ -119,6 +119,10 @@ pub trait Backend: Clone + Send + Sync + 'static {
+     fn ready(&self) -> bool {
+         false
+     }
++    /// The engine's push registration (`push` of `/bridge/call/state`); `None` when unknown.
++    fn push_state(&self) -> Option<PushBody> {
++        None
++    }
+ }
+ 
+ /// Receives the frames the UI never sees over the bridge, for the console to fetch.
+@@ -239,6 +243,7 @@ impl<B: Backend> Bridge<B> {
+         CallStateBody {
+             engine: self.inner.backend.ready(),
+             calls: ids.into_iter().map(|id| describe(&calls[&id], id, &self.inner.policy)).collect(),
++            push: self.inner.backend.push_state(),
+         }
+     }
+ 
+@@ -541,12 +546,25 @@ pub struct VideoStreamInfo {
+ pub struct CallStateBody {
+     pub engine: bool,
+     pub calls: Vec<CallInfo>,
++    /// Left out without an engine.
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub push: Option<PushBody>,
++}
++
++/// Whether Teams can push calls to the engine.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
++#[serde(rename_all = "camelCase")]
++pub struct PushBody {
++    /// The push socket is open and registered.
++    pub connected: bool,
++    /// Unix seconds of the last accepted registration; renewed every 40 minutes, valid for an hour.
++    pub registered_at: Option<i64>,
+ }
+ 
+ impl CallStateBody {
+     /// What a backend without an engine (or before the session) answers.
+     pub fn none() -> Self {
+-        CallStateBody { engine: false, calls: Vec::new() }
++        CallStateBody { engine: false, calls: Vec::new(), push: None }
+     }
+ }
+ 
+diff --git a/crates/web-backend/src/native.rs b/crates/web-backend/src/native.rs
+index 73ce735f..c540a6a8 100644
+--- a/crates/web-backend/src/native.rs
++++ b/crates/web-backend/src/native.rs
+@@ -18,7 +18,7 @@ use calling_wire::video_frame::VideoHub;
+ use session::{ReloadGate, Session, SessionConfig, Transport};
+ use tokio::sync::{mpsc, watch};
+ 
+-use crate::Backend;
++use crate::{Backend, PushBody};
+ use crate::devices::DevicePlan;
+ 
+ const START_RETRY_STEPS: [Duration; 3] =
+@@ -120,6 +120,11 @@ impl Backend for NativeBackend {
+     fn ready(&self) -> bool {
+         self.engine().is_some()
+     }
++
++    fn push_state(&self) -> Option<PushBody> {
++        let state = self.engine()?.push_state()?;
++        Some(PushBody { connected: state.connected, registered_at: state.registered_at })
++    }
+ }
+ 
+ /// Starts the engine in the background on two sessions over `transport` (the pair the launcher
+diff --git a/crates/web-backend/src/tests.rs b/crates/web-backend/src/tests.rs
+index 636db3be..9dcfbafb 100644
+--- a/crates/web-backend/src/tests.rs
++++ b/crates/web-backend/src/tests.rs
+@@ -10,6 +10,7 @@ use calling_wire::hold::HoldState;
+ struct Fake {
+     started: Arc<Mutex<Vec<(CallSpec, StartKind)>>>,
+     far_ends: Arc<Mutex<Vec<FarEnd>>>,
++    push: Option<PushBody>,
+ }
+ 
+ struct FarEnd {
+@@ -50,6 +51,9 @@ impl Backend for Fake {
+         Err("no meeting".into())
+     }
+     async fn stop(&self) {}
++    fn push_state(&self) -> Option<PushBody> {
++        self.push
++    }
+ }
+ 
+ async fn post(bridge: &Bridge<Fake>, content_type: &str, body: String) -> (StatusCode, String) {
+@@ -519,3 +523,12 @@ async fn video_is_served_as_a_jpeg_to_a_client_that_asks() {
+     let again = get("/bridge/call/video/2/screen", Some(&etag)).await.unwrap();
+     assert_eq!(again.status(), StatusCode::NOT_MODIFIED);
+ }
++
++#[test]
++fn call_state_tells_the_push_registration_and_leaves_it_out_without_an_engine() {
++    let push = Some(PushBody { connected: true, registered_at: Some(100) });
++    let body = serde_json::to_value(Bridge::new(Fake { push, ..Fake::default() }).call_state()).unwrap();
++    assert_eq!(body["push"], serde_json::json!({"connected": true, "registeredAt": 100}));
++    let none = serde_json::to_value(crate::CallStateBody::none()).unwrap();
++    assert_eq!(none, serde_json::json!({"engine": false, "calls": []}));
++}
+diff --git a/docs/web-backend.md b/docs/web-backend.md
+index 99e3b4a1..b26b1eb0 100644
+--- a/docs/web-backend.md
++++ b/docs/web-backend.md
+@@ -137,9 +137,14 @@ id, and leaves the ring ringing on the engine (the user can try again; it is not
+   "calls": [ { "id": "4", "state": "connected", "direction": "outgoing", "startedAt": 1798800000,
+                "audio": { "input": "OBS Virtual Mic", "output": "Call Out",
+                           "inputId": "obs_virtual_mic", "outputId": "call_out", "listenOnly": false },
+-               "video": [ { "stream": "4/screen", "kind": "screen" } ] } ] }
++               "video": [ { "stream": "4/screen", "kind": "screen" } ] } ],
++  "push": { "connected": true, "registeredAt": 1798799000 } }
+ ```
+ 
++`push` says whether Teams can deliver calls: `connected` while the push socket is open and registered,
++`registeredAt` the Unix time of the last registration the registrar accepted (renewed every 40 minutes,
++valid for an hour; `null` before the first). It is left out without an engine.
++
+ * `engine`: the call engine is up. Without a session, without an engine (`--no-calls`, a build without the
+   `engine` feature) or while it starts: `{"engine":false,"calls":[]}`.
+ * `id`: the call id the UI chose (a string). `state`: `ringing` (an outgoing call the other side's phone
