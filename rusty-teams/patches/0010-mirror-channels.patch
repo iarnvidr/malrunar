@@ -1,0 +1,88 @@
+diff --git a/crates/web-backend/src/mirror.rs b/crates/web-backend/src/mirror.rs
+index e93d452a..0c435956 100644
+--- a/crates/web-backend/src/mirror.rs
++++ b/crates/web-backend/src/mirror.rs
+@@ -166,6 +166,10 @@ pub trait Feed: Send + Sync + 'static {
+     fn sidebar(&self, with_folders: bool) -> impl Future<Output = Result<SidebarCounts, Failure>> + Send;
+     /// The `count` chats with the newest messages, from the local cache.
+     fn recent_chats(&self, count: usize) -> Vec<Recent>;
++    /// The channels of the joined teams, from the local cache.
++    fn channels(&self) -> Vec<String> {
++        Vec::new()
++    }
+     /// Reads the newest messages of one conversation; returns how many were new or changed.
+     fn messages(&self, conversation_id: &str) -> impl Future<Output = Result<usize, Failure>> + Send;
+     /// Reads the calendar window; returns the number of events.
+@@ -443,7 +447,8 @@ async fn pass<F: Feed>(
+         tally.sidebar = feed.sidebar(full).await?;
+         *last_list = Some(Instant::now());
+     }
+-    // Recent chats whose newest message moved since the last read, then whatever pushes named.
++    // Recent chats whose newest message moved since the last read, then whatever pushes named, then on
++    // a full pass every channel: the channel list carries no time that would show a missed post.
+     let mut targets: Vec<String> = Vec::new();
+     let mut seen: HashSet<String> = HashSet::new();
+     let recent = feed.recent_chats(config.chats);
+@@ -461,6 +466,9 @@ async fn pass<F: Feed>(
+             targets.push(id);
+         }
+     }
++    if full {
++        targets.extend(feed.channels().into_iter().filter(|id| seen.insert(id.clone())));
++    }
+     for (index, id) in targets.iter().enumerate() {
+         match feed.messages(id).await {
+             Ok(changed) => {
+@@ -588,6 +596,11 @@ impl Feed for NativeFeed {
+             .collect()
+     }
+ 
++    fn channels(&self) -> Vec<String> {
++        let Ok(sidebar) = self.engine.sidebar() else { return Vec::new() };
++        sidebar.teams.iter().flat_map(|team| team.channels.iter().map(|channel| channel.id.clone())).collect()
++    }
++
+     async fn messages(&self, conversation_id: &str) -> Result<usize, Failure> {
+         let delta = self.engine.fetch_newer(conversation_id).await.map_err(|error| classify(&error))?;
+         Ok(delta.added.len() + delta.updated.len())
+diff --git a/crates/web-backend/src/mirror_tests.rs b/crates/web-backend/src/mirror_tests.rs
+index 519ac130..174b4c0d 100644
+--- a/crates/web-backend/src/mirror_tests.rs
++++ b/crates/web-backend/src/mirror_tests.rs
+@@ -423,6 +423,7 @@ struct FakeFeed {
+     recent: Mutex<Vec<Recent>>,
+     sidebar_calls: AtomicUsize,
+     folder_calls: AtomicUsize,
++    channels: Mutex<Vec<String>>,
+     messages_read: Mutex<Vec<String>>,
+     calendar_calls: AtomicUsize,
+     published: Mutex<Vec<i64>>,
+@@ -455,6 +456,9 @@ impl Feed for FakeFeed {
+     fn recent_chats(&self, count: usize) -> Vec<Recent> {
+         self.recent.lock().unwrap().iter().take(count).cloned().collect()
+     }
++    fn channels(&self) -> Vec<String> {
++        self.channels.lock().unwrap().clone()
++    }
+     async fn messages(&self, conversation_id: &str) -> Result<usize, Failure> {
+         self.messages_read.lock().unwrap().push(conversation_id.to_owned());
+         Ok(1)
+@@ -596,3 +600,18 @@ fn the_calendar_rows_use_the_apps_cache_key() {
+     .unwrap_or_else(|_| panic!("the fixture must deserialize; update it with the type"));
+     assert_eq!(mirror::calendar_cache_key(&event), format!("Outlook::AAMk@{}", event.start.timestamp()));
+ }
++
++#[tokio::test]
++async fn every_full_pass_reads_the_channels_and_a_short_one_does_not() {
++    let feed = FakeFeed::new();
++    *feed.channels.lock().unwrap() = vec!["19:channel@thread.tacv2".into()];
++    let (pushes, task) = start(&feed, quick());
++    let reads = || feed.messages_read.lock().unwrap().iter().filter(|id| *id == "19:channel@thread.tacv2").count();
++    until("the first pass", || reads() == 1).await;
++    pushes.send(Push::Chat("19:other@thread.v2".into())).unwrap();
++    until("the short pass", || feed.messages_read.lock().unwrap().iter().any(|id| id == "19:other@thread.v2")).await;
++    assert_eq!(reads(), 1);
++    pushes.send(Push::Resync).unwrap();
++    until("the next full pass", || reads() == 2).await;
++    task.abort();
++}

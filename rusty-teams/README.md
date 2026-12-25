@@ -193,7 +193,7 @@ being split off, so read it as the open list, not as a guarantee):
 - upstream is fetched by commit id and asserted; the patches of `patches/` (`git diff --binary` of the port
   against that commit, split by area into manifests and docs, the libraries that gain a WebAssembly build,
   the browser app and shell, and the backend, followed by smaller changes on top: calls in the single
-  window, the server's snapshot version at start, the backoff of reloads for a missing token, a stop that keeps the key of the token cache, and the push registration in the call state; the port's own `.github/` and build output are not
+  window, the server's snapshot version at start, the backoff of reloads for a missing token, a stop that keeps the key of the token cache, the push registration in the call state, and the channels in each full mirror pass; the port's own `.github/` and build output are not
   part of them, and neither is `crates/web-app/dev/fixture.sqlite3`, a binary test database of the port's
   development scripts that no build step reads) are applied in file name order with `git apply`,
   and the resulting git tree must equal `RUSTY_TEAMS_PORT_TREE`, so a patch that no longer applies or changes
@@ -244,7 +244,7 @@ build prints the tree it got) and bump `VERSION`.
 ## Tests
 
 The image build runs the unit tests of the patched `session` crate (`cargo test -p session --lib`) and those of the
-backend for stopping, for keeping the key and for the call state (`cargo test -p web-backend --lib`, filtered), and
+backend for stopping, for keeping the key, for the call state and for the mirror (`cargo test -p web-backend --lib`, filtered), and
 those of the push registration state in `chatsvc`.
 
 `test/smoke.sh <image-ref>` (run by `scripts/smoke.sh rusty-teams`; it needs a `desktop-base` image):
