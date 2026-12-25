@@ -1,0 +1,267 @@
+diff --git a/crates/web-backend/src/bootstrap.rs b/crates/web-backend/src/bootstrap.rs
+index 76041ad6..511d9be4 100644
+--- a/crates/web-backend/src/bootstrap.rs
++++ b/crates/web-backend/src/bootstrap.rs
+@@ -140,28 +140,97 @@ fn supervise(browser: Browser, reloads: ReloadGate) {
+ }
+ 
+ /// Gives MSAL's session-cookie cache key an expiry once the page is signed in, so a restart of the
+-/// managed browser can still read the token cache (otherwise it asks to sign in again). One
+-/// success is enough; it is renewed on the next start. Same loop as the app's.
++/// managed browser can still read the token cache (otherwise it asks to sign in again). Repeated
++/// for as long as the backend runs: a relaunched browser or a new sign-in makes a new session
++/// cookie, and a browser that dies with one loses the cache.
+ pub fn spawn_msal_key_persistence(session: session::Session) {
+     if !session.can_persist_msal_key() {
+         return;
+     }
+-    tokio::spawn(async move {
+-        let mut wait = Duration::from_secs(5);
+-        loop {
+-            tokio::time::sleep(wait).await;
+-            match tokio::time::timeout(Duration::from_secs(10), session.persist_msal_key()).await {
+-                Ok(Ok(true)) => {
++    tokio::spawn(keep_persisting(
++        move || {
++            let session = session.clone();
++            async move {
++                match tokio::time::timeout(Duration::from_secs(10), session.persist_msal_key()).await {
++                    Ok(outcome) => outcome.map_err(|error| format!("not persisted: {error}")),
++                    Err(_) => Err("persistence timed out".to_owned()),
++                }
++            }
++        },
++        KEY_FIRST,
++        KEY_REFRESH,
++    ));
++}
++
++const KEY_FIRST: Duration = Duration::from_secs(5);
++/// How long a new key cookie can at most stay without an expiry.
++const KEY_REFRESH: Duration = Duration::from_secs(60);
++
++/// Calls `persist` for ever: with a growing wait until it first finds a key, then every `refresh`.
++/// Only the first success and the first of a run of failures are logged.
++async fn keep_persisting<F, Fut>(mut persist: F, first: Duration, refresh: Duration)
++where
++    F: FnMut() -> Fut,
++    Fut: std::future::Future<Output = Result<bool, String>>,
++{
++    let mut wait = first;
++    let (mut persisted, mut failing) = (false, false);
++    loop {
++        tokio::time::sleep(wait).await;
++        match persist().await {
++            Ok(found) => {
++                failing = false;
++                if found && !persisted {
+                     eprintln!("web-backend: msal key cookie persisted");
+-                    return;
++                    persisted = true;
++                }
++            }
++            Err(error) => {
++                if !failing {
++                    eprintln!("web-backend: msal key cookie {error}");
++                    failing = true;
+                 }
+-                Ok(Ok(false)) => {}
+-                Ok(Err(error)) => eprintln!("web-backend: msal key cookie not persisted: {error}"),
+-                Err(_) => eprintln!("web-backend: msal key cookie persistence timed out"),
+             }
+-            wait = (wait * 2).min(Duration::from_secs(300));
+         }
+-    });
++        wait = if persisted { refresh } else { (wait * 2).min(refresh) };
++    }
++}
++
++#[cfg(test)]
++mod msal_key_tests {
++    use std::sync::Arc;
++    use std::sync::atomic::{AtomicUsize, Ordering};
++
++    use super::*;
++
++    #[tokio::test]
++    async fn the_key_is_persisted_again_after_a_success_and_after_a_failure() {
++        let calls = Arc::new(AtomicUsize::new(0));
++        let seen = calls.clone();
++        let step = Duration::from_millis(1);
++        let task = tokio::spawn(keep_persisting(
++            move || {
++                let call = seen.fetch_add(1, Ordering::SeqCst);
++                async move {
++                    match call {
++                        0 => Ok(false),
++                        2 => Err("not persisted: browser gone".to_owned()),
++                        _ => Ok(true),
++                    }
++                }
++            },
++            step,
++            step,
++        ));
++        tokio::time::timeout(Duration::from_secs(5), async {
++            while calls.load(Ordering::SeqCst) < 5 {
++                tokio::time::sleep(step).await;
++            }
++        })
++        .await
++        .expect("persistence stopped");
++        task.abort();
++    }
+ }
+ 
+ /// The one-time visible sign-in: opens the managed browser's window, waits until Teams has a
+diff --git a/crates/web-backend/src/lib.rs b/crates/web-backend/src/lib.rs
+index 5b856638..4b99ba46 100644
+--- a/crates/web-backend/src/lib.rs
++++ b/crates/web-backend/src/lib.rs
+@@ -56,6 +56,7 @@ pub mod mirror;
+ pub mod native;
+ pub mod realtime;
+ pub mod session_routes;
++pub mod shutdown;
+ pub mod snapshot;
+ pub mod status;
+ 
+diff --git a/crates/web-backend/src/main.rs b/crates/web-backend/src/main.rs
+index bb31bfbe..4dd8b05d 100644
+--- a/crates/web-backend/src/main.rs
++++ b/crates/web-backend/src/main.rs
+@@ -18,6 +18,7 @@ use web_backend::mirror;
+ use web_backend::realtime::Hub;
+ use web_backend::realtime::native::NativeOpener;
+ use web_backend::session_routes::SessionApi;
++use web_backend::shutdown;
+ use web_backend::snapshot::Snapshots;
+ use web_backend::status::Status;
+ use web_backend::{Bridge, NoCalls, Policy};
+@@ -108,11 +109,7 @@ async fn run(options: config::Options, token: Option<Token>) {
+     let browser: Arc<Mutex<Option<browser::Browser>>> = Arc::default();
+     tokio::spawn(bring_up(options.clone(), status.clone(), snapshots.clone(), late, history, browser.clone()));
+     eprintln!("web-backend: listening on http://{}", options.listen);
+-    let served = axum::serve(listener, router)
+-        .with_graceful_shutdown(async {
+-            let _ = tokio::signal::ctrl_c().await;
+-        })
+-        .await;
++    let served = shutdown::serve_until(listener, router, shutdown::asked()).await;
+     let started = browser.lock().expect("browser lock").take();
+     if let Some(browser) = started {
+         let _ = browser.stop().await;
+diff --git a/crates/web-backend/src/shutdown.rs b/crates/web-backend/src/shutdown.rs
+new file mode 100644
+index 00000000..402c66b3
+--- /dev/null
++++ b/crates/web-backend/src/shutdown.rs
+@@ -0,0 +1,108 @@
++//! Stopping the backend. Supervisors stop a program with SIGTERM, and the browser must still be
++//! closed afterwards: closing it is what keeps the key of the Teams token cache.
++
++use std::future::{Future, IntoFuture};
++
++use axum::Router;
++use tokio::net::TcpListener;
++
++/// Resolves when the process is asked to stop: SIGTERM or ctrl-c (SIGINT). The signals are caught
++/// from the moment this is called, not from the first poll.
++#[cfg(unix)]
++pub fn asked() -> impl Future<Output = ()> {
++    use tokio::signal::unix::{SignalKind, signal};
++    let terminate = signal(SignalKind::terminate());
++    let interrupt = signal(SignalKind::interrupt());
++    async move {
++        // A handler that cannot be installed leaves that signal with its default action.
++        let (Ok(mut terminate), Ok(mut interrupt)) = (terminate, interrupt) else {
++            return std::future::pending().await;
++        };
++        tokio::select! {
++            _ = terminate.recv() => {}
++            _ = interrupt.recv() => {}
++        }
++    }
++}
++
++#[cfg(not(unix))]
++pub fn asked() -> impl Future<Output = ()> {
++    async {
++        let _ = tokio::signal::ctrl_c().await;
++    }
++}
++
++/// Serves until `stop` resolves. Open requests are not waited for: event streams never end on
++/// their own, and waiting for them would leave no time to close the browser.
++pub async fn serve_until(
++    listener: TcpListener,
++    router: Router,
++    stop: impl Future<Output = ()>,
++) -> std::io::Result<()> {
++    let serve = axum::serve(listener, router).into_future();
++    tokio::select! {
++        served = serve => served,
++        () = stop => Ok(()),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use std::time::Duration;
++
++    use axum::body::{Body, Bytes};
++    use axum::routing::get;
++    use futures_util::StreamExt;
++    use tokio::io::{AsyncReadExt, AsyncWriteExt};
++    use tokio::net::TcpStream;
++    use tokio::sync::oneshot;
++
++    use super::*;
++
++    async fn endless() -> Body {
++        let first = futures_util::stream::once(async {
++            Ok::<_, std::io::Error>(Bytes::from_static(b"data: 1\n\n"))
++        });
++        Body::from_stream(first.chain(futures_util::stream::pending()))
++    }
++
++    #[tokio::test]
++    async fn an_open_event_stream_does_not_delay_the_stop() {
++        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let address = listener.local_addr().unwrap();
++        let router = Router::new().route("/events", get(endless));
++        let (stop, stopped) = oneshot::channel::<()>();
++        let served = tokio::spawn(serve_until(listener, router, async {
++            let _ = stopped.await;
++        }));
++        let mut client = TcpStream::connect(address).await.unwrap();
++        client
++            .write_all(b"GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n")
++            .await
++            .unwrap();
++        let mut answer = [0; 64];
++        assert!(client.read(&mut answer).await.unwrap() > 0);
++
++        stop.send(()).unwrap();
++        tokio::time::timeout(Duration::from_secs(5), served)
++            .await
++            .expect("the server waited for the open stream")
++            .unwrap()
++            .unwrap();
++    }
++
++    #[cfg(unix)]
++    #[tokio::test]
++    async fn sigterm_asks_for_the_stop() {
++        // Caught from this call on, so the signal cannot end the test process.
++        let asked = asked();
++        let status = std::process::Command::new("sh")
++            .args(["-c", &format!("kill -TERM {}", std::process::id())])
++            .status()
++            .unwrap();
++        assert!(status.success());
++        tokio::time::timeout(Duration::from_secs(5), asked)
++            .await
++            .expect("SIGTERM was not seen");
++    }
++}
