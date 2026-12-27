@@ -7,6 +7,7 @@ import socket
 import threading
 import time
 import unittest
+from unittest.mock import Mock, patch
 import urllib.request
 from http.server import ThreadingHTTPServer
 
@@ -70,6 +71,20 @@ class MiscTests(unittest.TestCase):
 
 
 class RelayTests(TempDir, unittest.TestCase):
+    def test_dns_and_send_failure_do_not_interrupt_capture(self):
+        outgoing = Mock()
+        outgoing.sendto.side_effect = [OSError(), None, None]
+        capture = Mock()
+        with patch.object(relay, 'destination', relay.Destination()), patch.object(relay, 'active_capture', capture), \
+                patch.object(relay.time, 'monotonic', side_effect=[10, 10.1, 11, 12, 12.1]), \
+                patch.object(socket, 'gethostbyname', side_effect=[socket.gaierror(), '127.0.0.2', '127.0.0.3']) as dns:
+            for _ in range(5):
+                relay.forward(b'test', outgoing)
+        self.assertEqual(dns.call_count, 3)
+        self.assertEqual(outgoing.sendto.call_count, 3)
+        self.assertEqual(outgoing.sendto.call_args.args[1][0], '127.0.0.3')
+        self.assertEqual(len(capture.method_calls), 5)
+
     def test_capture_control_api_and_forwarding(self):
         relay.CAPTURE_DIR = self.tmp / "captures"
         target = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)

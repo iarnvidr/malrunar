@@ -1,0 +1,26 @@
+diff --git a/crates/web-backend/src/mirror.rs b/crates/web-backend/src/mirror.rs
+index 0be818c..d19b92e 100644
+--- a/crates/web-backend/src/mirror.rs
++++ b/crates/web-backend/src/mirror.rs
+@@ -580,6 +580,21 @@ impl Feed for NativeFeed {
+     async fn sidebar(&self, with_folders: bool) -> Result<SidebarCounts, Failure> {
+         self.engine.refresh_sidebar().await.map_err(|error| classify(&error))?;
+         if with_folders {
++            // The initial sidebar has a size limit. Unlike a desktop user, the mirror
++            // never scrolls to the end. Use the engine's own continuation and hidden
++            // chat handling. Keep each pass bounded, including for a stuck cursor.
++            for _ in 0..8 {
++                if !self.engine.has_older_chats() || self.engine.is_loading_older_chats() {
++                    break;
++                }
++                if let Err(error) = self.engine.load_older_chats().await {
++                    let failure = classify(&error);
++                    if !matches!(failure, Failure::Other(_)) {
++                        return Err(failure);
++                    }
++                    break;
++                }
++            }
+             // Folders can fail (a token wait) without making the chat list stale.
+             if let Err(error) = self.engine.refresh_folders().await {
+                 let failure = classify(&error);
