@@ -216,8 +216,33 @@ class ControlHandler(BaseHTTPRequestHandler):
         self.send_json(200, {"ok": True})
 
 
+class Destination:
+    """Keep receiving and recording during destination outages."""
+
+    def __init__(self):
+        self.target = self.address = None
+        self.refresh = 0
+
+    def send(self, payload, outgoing):
+        now = time.monotonic()
+        try:
+            if self.target != TARGET or now >= self.refresh:
+                self.target = TARGET
+                self.address = (socket.gethostbyname(TARGET[0]), TARGET[1])
+                self.refresh = now + 60
+            if self.address:
+                outgoing.sendto(payload, self.address)
+        except OSError as exc:
+            self.address = None
+            self.refresh = now + 1
+            print(f"UDP destination unavailable ({type(exc).__name__}), retrying in one second", flush=True)
+
+
+destination = Destination()
+
+
 def forward(payload, outgoing):
-    outgoing.sendto(payload, TARGET)
+    destination.send(payload, outgoing)
     with state_lock:
         capture = active_capture
     if capture:
